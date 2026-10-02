@@ -6264,9 +6264,9 @@ static bool ggml_hexagon_buffer_maps_extended(ggml_backend_buffer_t buffer) {
 // or the enqueue path would crash on:
 //   bound: data, a Hexagon buffer and the tensor extra (a transposed view needs ggml_backend_view_init)
 //   128-byte aligned data; dX disjoint from dY and W
-//   dY and dX not in a WEIGHTS-usage buffer: on v81 such a buffer maps as an extended DMA64 region (dX is written by
-//   HVX, which cannot reach it; dY rows may go through 1D DMA, which truncates), and tensors set in it carry the weight
-//   flag, which exempts them from the DSP's dirty-range cache flush (the host could read a stale dX)
+//   dY and dX not in a WEIGHTS-usage buffer: on v81 such a buffer maps as an extended DMA64 region, which op_out_prod
+//   rejects for dY and dX (HVX writes dX; the DMA fallbacks for very long dY rows are 1D, 32-bit), and tensors set in
+//   it carry the weight flag, which exempts them from the DSP's dirty-range cache flush (a stale dX for the host)
 // check_data: graph time, all of it. Otherwise (supports_op, tensors possibly not allocated yet): what is known.
 static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bool check_data) {
     const struct ggml_tensor * src0 = dst->src[0];

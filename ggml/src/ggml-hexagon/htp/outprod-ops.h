@@ -98,8 +98,8 @@ enum htp_outprod_reject {
     HTP_OUTPROD_REJ_SIZE,       // a size beyond the 32-bit htp_tensor fields
     HTP_OUTPROD_REJ_ALIGN,      // tensor data not 128-byte aligned
     HTP_OUTPROD_REJ_UNBOUND,    // tensor without data, buffer or extra, or not in a Hexagon buffer (view_init missing?)
-    HTP_OUTPROD_REJ_WEIGHT_BUF, // dY or dX in a WEIGHTS-usage buffer: an extended (DMA64) mapping on v81, which HVX
-                                // cannot write and 1D DMA truncates, and weight-flagged tensors get no DSP cache flush
+    HTP_OUTPROD_REJ_WEIGHT_BUF, // dY or dX in a WEIGHTS-usage buffer: an extended (DMA64) mapping on v81, which the DSP
+                                // rejects for dY and dX, and weight-flagged tensors get no DSP dirty-range cache flush
     HTP_OUTPROD_REJ_OVERLAP,    // dX overlaps dY or W
 };
 
