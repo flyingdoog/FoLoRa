@@ -146,8 +146,9 @@ static void reference_rows(const std::vector<float> & w, const std::vector<float
     for (auto & t : th) t.join();
 }
 
-// reference rows: all rows up to max_all, else the first 8, the last 8 and one row in every 32-row tile (at a varying
-// position inside the tile), so that every M block, thread row range and tile row is checked
+// reference rows: all rows up to max_all, else the first 8, the last 8 and in every 32-row tile at least one row (at a
+// position that varies from tile to tile; more rows per tile when there are few tiles, about max_all in total), so
+// that every M block, thread row range and tile is checked
 static std::vector<int> pick_rows(int M, int max_all) {
     std::vector<int> rows;
     if (M <= max_all) {
@@ -156,7 +157,13 @@ static std::vector<int> pick_rows(int M, int max_all) {
     }
     for (int t = 0; t < 8; t++) rows.push_back(t);
     for (int t = M - 8; t < M; t++) rows.push_back(t);
-    for (int j = 0; j * 32 < M; j++) rows.push_back(std::min(M - 1, 32 * j + (7 * j + 3) % 32));
+    const int n_tiles = (M + 31) / 32;
+    const int per     = std::max(1, std::min(32, (max_all - 16) / n_tiles));
+    for (int j = 0; j < n_tiles; j++) {
+        for (int q = 0; q < per; q++) {
+            rows.push_back(std::min(M - 1, 32 * j + (7 * j + 3 + q * 32 / per) % 32));
+        }
+    }
     std::sort(rows.begin(), rows.end());
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
     return rows;
@@ -656,7 +663,11 @@ int main(int argc, char ** argv) {
             ggml_free(ctx);
 
             if (negative && !negative_done) {
-                n_fail += run_negative(be, plan_fn, sh, W, M, seed);
+                if (plan_fn) {
+                    n_fail += run_negative(be, plan_fn, sh, W, M, seed);
+                } else {  // another backend would run (and crash on) the unbound view
+                    printf("{\"negative\": true, \"skipped\": \"not a Hexagon device\"}\n");
+                }
                 negative_done = true;
             }
         }
