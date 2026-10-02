@@ -1,0 +1,674 @@
+// outprod-bench (nputrain milestones N2/N3): device test of the Hexagon OUT_PROD op, the frozen-weight input gradient of
+// LoRA training, dX = ggml_out_prod(W, ggml_transpose(dY)), exactly as the training server will build it:
+//   W  [in, out] F16 in a WEIGHTS-usage buffer (usage set before the upload, as npu-gemm-server does)
+//   dY [out, M]  F32 in an activation buffer; dYt = ggml_transpose(dY) bound with ggml_backend_view_init
+//   dX [in, M]   F32 in the same activation buffer
+// Built with the libraries of the same tree (tools/nputrain/outprod/build_bench.sh; the VM's build_tandem.sh builds it
+// into out-<tag>/bin and ships this source in out-<tag>/src). For each GDN F16 shape and token count it reports
+// (JSON lines):
+//   the plan the backend runs (queried from the host library: ggml_backend_hexagon_out_prod_plan), or why it rejects
+//   time per call (host->device copy, compute, device->host copy; best and median of -r runs) and TFLOPS
+//   accuracy vs an fp64 reference of the fp32 inputs on token rows covering every 32-row tile (all rows with
+//   --full-ref), optionally also vs the ggml CPU backend running the same graph (--cpu): NMSE, worst per-row NMSE,
+//   max error / row max
+//   dx_hash (FNV-1a 64 of dX) and hkey: runs with other thread counts (GGML_HEXAGON_NHVX) and the same K split
+//   (--ks) must print the same hash for the same hkey (the simulator shows the bits do not depend on threads or chunks)
+//   repeatability: every timed call (dX poisoned with NaN before each) bit-identical to the first; again after an
+//   interleaved forward MUL_MAT on the same W; and the error after rewriting dY in place (stale-cache class)
+// Every graph_compute status is checked. An unsupported GDN shape is a failure (--allow-unsupported: report only).
+// --negative: per shape, graphs the backend must reject without crashing or poisoning the session (transposed view
+//   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer), each followed by the normal call, which must
+//   still give the same bits.
+// Probe mode (--probe): GGML_HEXAGON_OUTPROD_PROBE=<mode>,<nc>,<ksplit> (+ GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1) per run:
+//   1 weight DMA only, 2 + tile conversion, 3 everything but the output store, 0 full; for every K split of --probe-ks
+//   and N chunk of --probe-nc (0 = the solver's choice); reports time per call and the weight bytes the DMA moved per
+//   second.
+//
+// usage: outprod-bench [-d HTP0] [-m 32,64,429,744,840,1104,2048] [-s qkv,z,out,ab] [-r 5] [--ks S] [--cpu]
+//                      [--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256]
+//                      [--probe-ks 0] [--seed 1]
+// exit status: 0 if every case passed (NMSE <= 1e-6, row NMSE <= 1e-5, finite, bit-identical repeats, statuses)
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include "outprod-ops.h"  // ggml/src/ggml-hexagon/htp: struct htp_outprod_kernel_params, reject strings, time model
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef OUTPROD_BENCH_REV
+#define OUTPROD_BENCH_REV "unknown"
+#endif
+
+struct shape {
+    const char * name;
+    int          in, out;  // W ne[0] = in (dX columns), ne[1] = out (contraction)
+};
+
+static const shape SHAPES[] = {
+    {"qkv", 2560, 8192},  // linear_attn.in_proj_qkv
+    {"z",   2560, 4096},  // linear_attn.in_proj_z
+    {"out", 4096, 2560},  // linear_attn.out_proj
+    {"ab",  2560,   32},  // linear_attn.in_proj_a / in_proj_b
+};
+
+typedef int (*out_prod_plan_fn_t)(ggml_backend_t backend, const ggml_tensor * op, int check_data, void * kp_out,
+                                  size_t kp_size);
+
+static double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static std::vector<int> parse_ints(const std::string & s) {
+    std::vector<int> v;
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t q = s.find(',', p);
+        if (q == std::string::npos) q = s.size();
+        v.push_back(atoi(s.substr(p, q - p).c_str()));
+        p = q + 1;
+    }
+    return v;
+}
+
+static uint64_t fnv1a64(const void * data, size_t n) {
+    const uint8_t * p = (const uint8_t *) data;
+    uint64_t        h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+// W: random sign, log-uniform magnitude in [2^-10, 2^-4) (rms about 0.02), rounded to F16
+static void make_w(std::vector<ggml_fp16_t> & h, std::vector<float> & f, int in, int out, uint32_t seed) {
+    std::mt19937 rng(seed * 7919u + (uint32_t) in * 31u + (uint32_t) out);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    f.resize((size_t) in * out);
+    h.resize(f.size());
+    for (auto & v : f) {
+        const float mag = std::exp2(-10.0f + 6.0f * u(rng));
+        v = u(rng) < 0.5f ? -mag : mag;
+    }
+    ggml_fp32_to_fp16_row(f.data(), h.data(), (int64_t) f.size());
+    for (size_t i = 0; i < f.size(); i++) f[i] = ggml_fp16_to_fp32(h[i]);  // the reference uses the stored weight
+}
+
+// dY as the client sends it: per element sign and log-uniform magnitude over 22 binades, rows scaled to max ~2^12,
+// rows t % 13 == 12 all zero
+static void make_dy(std::vector<float> & d, int out, int m, uint32_t seed) {
+    std::mt19937 rng(seed * 104729u + (uint32_t) out * 17u + (uint32_t) m);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    d.resize((size_t) out * m);
+    for (int t = 0; t < m; t++) {
+        for (int o = 0; o < out; o++) {
+            const float mag = std::exp2(12.0f - 22.0f * u(rng));
+            const float v   = u(rng) < 0.5f ? -mag : mag;
+            d[(size_t) t * out + o] = (t % 13 == 12) ? 0.0f : v;
+        }
+    }
+}
+
+// fp64 reference of the given token rows: ref[r][i] = sum_o dY[row r][o] * W[o][i]
+static void reference_rows(const std::vector<float> & w, const std::vector<float> & dy, int in, int out,
+                           const std::vector<int> & rows, std::vector<double> & ref) {
+    ref.assign(rows.size() * (size_t) in, 0.0);
+    const int nt = std::max(1, std::min((int) std::thread::hardware_concurrency(), 8));
+    std::vector<std::thread> th;
+    for (int k = 0; k < nt; k++) {
+        th.emplace_back([&, k]() {
+            std::vector<double> acc(in);
+            for (size_t r = k; r < rows.size(); r += nt) {
+                std::fill(acc.begin(), acc.end(), 0.0);
+                const float * d = dy.data() + (size_t) rows[r] * out;
+                for (int o = 0; o < out; o++) {
+                    const double a = d[o];
+                    if (a == 0.0) continue;
+                    const float * wr = w.data() + (size_t) o * in;
+                    for (int i = 0; i < in; i++) acc[i] += a * wr[i];
+                }
+                std::copy(acc.begin(), acc.end(), ref.begin() + r * (size_t) in);
+            }
+        });
+    }
+    for (auto & t : th) t.join();
+}
+
+// reference rows: all rows up to max_all, else the first 8, the last 8 and one row in every 32-row tile (at a varying
+// position inside the tile), so that every M block, thread row range and tile row is checked
+static std::vector<int> pick_rows(int M, int max_all) {
+    std::vector<int> rows;
+    if (M <= max_all) {
+        for (int t = 0; t < M; t++) rows.push_back(t);
+        return rows;
+    }
+    for (int t = 0; t < 8; t++) rows.push_back(t);
+    for (int t = M - 8; t < M; t++) rows.push_back(t);
+    for (int j = 0; j * 32 < M; j++) rows.push_back(std::min(M - 1, 32 * j + (7 * j + 3) % 32));
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+
+struct errs {
+    double nmse = 0, row_nmse = 0, max_rel = 0;
+    size_t nonfinite = 0;
+};
+
+static errs compare_rows(const float * got, const std::vector<double> & ref, const std::vector<int> & rows, int in) {
+    errs e;
+    double num = 0, den = 0;
+    for (size_t r = 0; r < rows.size(); r++) {
+        const float * g = got + (size_t) rows[r] * in;
+        const double * f = ref.data() + r * in;
+        double rn = 0, rd = 0, rmax = 0, emax = 0;
+        for (int i = 0; i < in; i++) {
+            if (!std::isfinite(g[i])) { e.nonfinite++; continue; }
+            const double d = g[i] - f[i];
+            rn += d * d;
+            rd += f[i] * f[i];
+            rmax = std::max(rmax, std::fabs(f[i]));
+            emax = std::max(emax, std::fabs(d));
+        }
+        num += rn;
+        den += rd;
+        if (rd > 0) {
+            e.row_nmse = std::max(e.row_nmse, rn / rd);
+            e.max_rel  = std::max(e.max_rel, emax / rmax);
+        } else if (rn > 0) {
+            e.row_nmse = 1;  // reference row zero, output not
+        }
+    }
+    e.nmse = den > 0 ? num / den : (num > 0 ? 1 : 0);
+    return e;
+}
+
+static errs compare_full(const float * got, const float * ref, int in, int m) {
+    errs e;
+    double num = 0, den = 0;
+    for (int t = 0; t < m; t++) {
+        double rn = 0, rd = 0, rmax = 0, emax = 0;
+        for (int i = 0; i < in; i++) {
+            const float g = got[(size_t) t * in + i], f = ref[(size_t) t * in + i];
+            if (!std::isfinite(g)) { e.nonfinite++; continue; }
+            const double d = (double) g - f;
+            rn += d * d;
+            rd += (double) f * f;
+            rmax = std::max(rmax, (double) std::fabs(f));
+            emax = std::max(emax, std::fabs(d));
+        }
+        num += rn;
+        den += rd;
+        if (rd > 0) {
+            e.row_nmse = std::max(e.row_nmse, rn / rd);
+            e.max_rel  = std::max(e.max_rel, emax / rmax);
+        } else if (rn > 0) {
+            e.row_nmse = 1;
+        }
+    }
+    e.nmse = den > 0 ? num / den : (num > 0 ? 1 : 0);
+    return e;
+}
+
+// the plan the backend would run (host query), or the solver's plan for an assumed VTCM size / thread count
+struct plan_info {
+    int    reject = HTP_OUTPROD_REJ_PLAN;
+    bool   from_host = false;
+    htp_outprod_kernel_params kp{};
+};
+
+static plan_info query_plan(out_prod_plan_fn_t fn, ggml_backend_t be, const ggml_tensor * op, bool check_data, int in,
+                            int out, int M) {
+    plan_info p;
+    if (fn) {
+        p.reject    = fn(be, op, check_data ? 1 : 0, &p.kp, sizeof(p.kp));
+        p.from_host = true;
+        if (p.reject == HTP_OUTPROD_OK && p.kp.magic != HTP_OUTPROD_MAGIC) {
+            p.reject = HTP_OUTPROD_REJ_PLAN;  // header skew between this program and the library
+        }
+    } else {
+        p.reject = htp_outprod_make_params(&p.kp, HTP_TYPE_F16, out, in, M, in * 2, out, in, 8, (size_t) 8 << 20, 0, 0, 0);
+    }
+    return p;
+}
+
+static void poison(ggml_tensor * t) {
+    std::vector<uint8_t> p(ggml_nbytes(t), 0xff);  // all-ones floats are NaN
+    ggml_backend_tensor_set(t, p.data(), 0, p.size());
+}
+
+static const char * status_str(ggml_status s) {
+    return s == GGML_STATUS_SUCCESS ? "success" : s == GGML_STATUS_FAILED ? "failed" : s == GGML_STATUS_ABORTED ? "aborted"
+                                                                                                             : "other";
+}
+
+// --negative: graphs the backend must reject before anything reaches the DSP (no crash, no sticky error), each followed
+// by the normal graph, whose bits must not change. Returns the number of failures.
+static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const shape & sh, ggml_tensor * W, int M,
+                        uint32_t seed) {
+    const int in = sh.in, out = sh.out;
+    int       n_fail = 0;
+    std::vector<float> hdy;
+    make_dy(hdy, out, M, seed);
+
+    ggml_init_params ap = {32 * ggml_tensor_overhead() + 8 * ggml_graph_overhead(), nullptr, true};
+    ggml_context * ctx  = ggml_init(ap);
+    ggml_tensor * dy    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out, M);
+    ggml_tensor * dyt   = ggml_transpose(ctx, dy);           // bound with view_init: the normal graph
+    ggml_tensor * dx    = ggml_out_prod(ctx, W, dyt);
+    ggml_tensor * dyt_u = ggml_transpose(ctx, dy);           // never bound (created before allocation: data NULL)
+    ggml_tensor * dx_u  = ggml_out_prod(ctx, W, dyt_u);
+    ggml_tensor * dx_o  = ggml_out_prod(ctx, W, dyt);        // placed over dY
+    ggml_tensor * dx_w  = ggml_out_prod(ctx, W, dyt);        // in a WEIGHTS-usage buffer
+    const size_t align = 256;
+    const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx);
+    const size_t off_dx = (dy_bytes + align - 1) / align * align;
+    const size_t off_du = off_dx + (dx_bytes + align - 1) / align * align;
+    const size_t total  = off_du + dx_bytes + align;
+    ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), total);
+    ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), dx_bytes + align);
+    if (!abuf || !wbuf) {
+        printf("{\"negative\": true, \"shape\": \"%s\", \"m\": %d, \"error\": \"allocation failed\"}\n", sh.name, M);
+        if (abuf) ggml_backend_buffer_free(abuf);
+        if (wbuf) ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        return 1;
+    }
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);  // before any use: decides the mapping
+    char * abase = (char *) ggml_backend_buffer_get_base(abuf);
+    ggml_backend_tensor_alloc(abuf, dy, abase);
+    ggml_backend_view_init(dyt);
+    ggml_backend_tensor_alloc(abuf, dx, abase + off_dx);
+    ggml_backend_tensor_alloc(abuf, dx_u, abase + off_du);
+    ggml_backend_tensor_alloc(abuf, dx_o, abase);  // overlaps dY
+    ggml_backend_tensor_alloc(wbuf, dx_w, (char *) ggml_backend_buffer_get_base(wbuf));
+    ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
+
+    auto graph_of = [&](ggml_tensor * t) {
+        ggml_cgraph * g = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g, t);
+        return g;
+    };
+    ggml_cgraph * g = graph_of(dx);
+
+    std::vector<float> ref((size_t) in * M), got((size_t) in * M);
+    poison(dx);
+    const ggml_status s0 = ggml_backend_graph_compute(be, g);
+    ggml_backend_tensor_get(dx, ref.data(), 0, dx_bytes);
+    const uint64_t h0 = fnv1a64(ref.data(), dx_bytes);
+    if (s0 != GGML_STATUS_SUCCESS) {
+        printf("{\"negative\": true, \"shape\": \"%s\", \"m\": %d, \"error\": \"normal call %s\"}\n", sh.name, M,
+               status_str(s0));
+        n_fail++;
+    }
+
+    // after each rejected graph: the normal call must still succeed with the same bits
+    auto normal_again = [&]() {
+        poison(dx);
+        const ggml_status s = ggml_backend_graph_compute(be, g);
+        ggml_backend_tensor_get(dx, got.data(), 0, dx_bytes);
+        return s == GGML_STATUS_SUCCESS && fnv1a64(got.data(), dx_bytes) == h0;
+    };
+
+    struct neg_case {
+        const char *  name;
+        ggml_tensor * t;
+        int           want;  // expected reject code from the host's plan query
+    };
+    const neg_case cases[] = {
+        {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND},
+        {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP},
+        {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF},
+    };
+    for (const neg_case & c : cases) {
+        const plan_info   p   = query_plan(plan_fn, be, c.t, true, in, out, M);
+        const bool        sup = ggml_backend_supports_op(be, c.t);
+        const ggml_status s   = ggml_backend_graph_compute(be, graph_of(c.t));
+        bool ok = p.reject == c.want && s != GGML_STATUS_SUCCESS;  // supports_op is reported only: it cannot see an
+                                                                   // unbound view
+        const bool again = normal_again();
+        ok = ok && again;
+        n_fail += !ok;
+        printf("{\"negative\": true, \"shape\": \"%s\", \"m\": %d, \"case\": \"%s\", \"plan\": \"%s\", "
+               "\"supports_op\": %s, \"compute\": \"%s\", \"normal_after\": %s, \"pass\": %s}\n",
+               sh.name, M, c.name, htp_outprod_reject_str(p.reject), sup ? "true" : "false", status_str(s),
+               again ? "true" : "false", ok ? "true" : "false");
+        fflush(stdout);
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_backend_buffer_free(abuf);
+    ggml_free(ctx);
+    return n_fail;
+}
+
+int main(int argc, char ** argv) {
+    std::string dev_name = "HTP0", m_list = "32,64,429,744,840,1104,2048", s_list = "qkv,z,out", nc_list = "0,64,128,256",
+                ks_list = "0";
+    int reps = 5, ref_rows_max = 64, ks_force = 0;
+    uint32_t seed = 1;
+    bool use_cpu = false, full_ref = false, probe = false, negative = false, allow_unsupported = false;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
+        if (a == "-d") dev_name = next();
+        else if (a == "-m") m_list = next();
+        else if (a == "-s") s_list = next();
+        else if (a == "-r") reps = std::max(1, atoi(next().c_str()));
+        else if (a == "--ks") ks_force = atoi(next().c_str());
+        else if (a == "--cpu") use_cpu = true;
+        else if (a == "--full-ref") full_ref = true;
+        else if (a == "--negative") negative = true;
+        else if (a == "--allow-unsupported") allow_unsupported = true;
+        else if (a == "--probe") probe = true;
+        else if (a == "--probe-nc") nc_list = next();
+        else if (a == "--probe-ks") ks_list = next();
+        else if (a == "--ref-rows") ref_rows_max = atoi(next().c_str());
+        else if (a == "--seed") seed = (uint32_t) atoi(next().c_str());
+        else {
+            fprintf(stderr, "usage: %s [-d HTP0] [-m 32,64,...] [-s qkv,z,out,ab] [-r 5] [--ks S] [--cpu] [--full-ref] "
+                            "[--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256] [--probe-ks 0,1,2,4] "
+                            "[--ref-rows 64] [--seed 1]\n", argv[0]);
+            return 1;
+        }
+    }
+    const std::vector<int> ms = parse_ints(m_list), ncs = parse_ints(nc_list), kss = parse_ints(ks_list);
+    if (getenv("GGML_HEXAGON_OUTPROD_PROBE") || getenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW")) {
+        fprintf(stderr, "unset GGML_HEXAGON_OUTPROD_PROBE(_ALLOW): the bench sets them itself (--ks, --probe)\n");
+        return 1;
+    }
+    // forced K split for every call (full op): runs with different GGML_HEXAGON_NHVX compare bits at the same split
+    char ks_env[32] = "";
+    if (ks_force > 0) {
+        snprintf(ks_env, sizeof(ks_env), "0,0,%d", ks_force);
+        setenv("GGML_HEXAGON_OUTPROD_PROBE", ks_env, 1);
+    }
+
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
+    if (!dev) { fprintf(stderr, "no device %s\n", dev_name.c_str()); return 1; }
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) { fprintf(stderr, "cannot init %s\n", dev_name.c_str()); return 1; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto plan_fn = reg ? (out_prod_plan_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_out_prod_plan")
+                       : nullptr;
+    ggml_backend_t cpu = nullptr;
+    if (use_cpu) {
+        cpu = ggml_backend_cpu_init();
+        ggml_backend_cpu_set_n_threads(cpu, std::max(1, std::min((int) std::thread::hardware_concurrency(), 8)));
+    }
+    const char * nhvx = getenv("GGML_HEXAGON_NHVX");
+    printf("{\"device\": \"%s\", \"bench_rev\": \"%s\", \"magic\": \"0x%08x\", \"plan_source\": \"%s\", \"reps\": %d, "
+           "\"ks_forced\": %d, \"nhvx_env\": \"%s\", \"probe\": %s, \"cpu_ref\": %s}\n",
+           dev_name.c_str(), OUTPROD_BENCH_REV, (unsigned) HTP_OUTPROD_MAGIC, plan_fn ? "host" : "assumed (8 MB, 8 threads)",
+           reps, ks_force, nhvx ? nhvx : "", probe ? "true" : "false", use_cpu ? "true" : "false");
+    fflush(stdout);
+
+    int n_fail = 0;
+    for (const shape & sh : SHAPES) {
+        if (("," + s_list + ",").find("," + std::string(sh.name) + ",") == std::string::npos) continue;
+        const int in = sh.in, out = sh.out;
+
+        // weights: allocate, mark WEIGHTS, then upload (the server's order; on v81 this selects the DMA64 mapping)
+        std::vector<ggml_fp16_t> wh;
+        std::vector<float>       wf;
+        make_w(wh, wf, in, out, seed);
+        ggml_init_params wp = {4 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context * wctx = ggml_init(wp);
+        ggml_tensor * W  = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, in, out);
+        ggml_tensor * Wc = nullptr;
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+        if (!wbuf) { fprintf(stderr, "weight allocation failed\n"); return 1; }
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(W, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
+        ggml_context *        wcctx = nullptr;
+        ggml_backend_buffer_t wcbuf = nullptr;
+        if (cpu) {
+            wcctx = ggml_init(wp);
+            Wc    = ggml_new_tensor_2d(wcctx, GGML_TYPE_F16, in, out);
+            wcbuf = ggml_backend_alloc_ctx_tensors(wcctx, cpu);
+            ggml_backend_tensor_set(Wc, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
+        }
+
+        bool negative_done = false;
+        for (int M : ms) {
+            if (M <= 0) continue;
+            // activation buffer with dY then dX, placed by hand as the server does (tensor_alloc + view_init)
+            ggml_init_params ap = {16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true};
+            ggml_context * ctx = ggml_init(ap);
+            ggml_tensor * dy  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out, M);
+            ggml_tensor * dyt = ggml_transpose(ctx, dy);
+            ggml_tensor * dx  = ggml_out_prod(ctx, W, dyt);
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, in, M);  // forward input for the interleave check
+            ggml_tensor * y   = ggml_mul_mat(ctx, W, x);
+            const size_t align = 256;
+            const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx);
+            const size_t x_bytes = ggml_nbytes(x), y_bytes = ggml_nbytes(y);
+            const size_t off_dx = (dy_bytes + align - 1) / align * align;
+            const size_t off_x  = off_dx + (dx_bytes + align - 1) / align * align;
+            const size_t off_y  = off_x + (x_bytes + align - 1) / align * align;
+            const size_t total  = off_y + y_bytes + align;
+            ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), total);
+            if (!abuf) { fprintf(stderr, "activation allocation failed\n"); return 1; }
+            char * abase = (char *) ggml_backend_buffer_get_base(abuf);
+            ggml_backend_tensor_alloc(abuf, dy, abase);
+            ggml_backend_view_init(dyt);
+            ggml_backend_tensor_alloc(abuf, dx, abase + off_dx);
+            ggml_backend_tensor_alloc(abuf, x, abase + off_x);
+            ggml_backend_tensor_alloc(abuf, y, abase + off_y);
+            ggml_cgraph * g = ggml_new_graph(ctx);
+            ggml_build_forward_expand(g, dx);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+
+            const plan_info pl = query_plan(plan_fn, be, dx, true, in, out, M);
+            if (!ggml_backend_supports_op(be, dx) || pl.reject != HTP_OUTPROD_OK) {
+                const bool fail = !allow_unsupported;
+                printf("{\"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"supported\": false, \"reason\": \"%s\", "
+                       "\"pass\": %s}\n", sh.name, in, out, M, htp_outprod_reject_str(pl.reject), fail ? "false" : "true");
+                fflush(stdout);
+                n_fail += fail;
+                ggml_backend_buffer_free(abuf);
+                ggml_free(ctx);
+                continue;
+            }
+            const htp_outprod_kernel_params & kp = pl.kp;
+            const double est_ms  = htp_outprod_est_ns(out, in, M, kp.k_split, kp.m_chunk, kp.n_chunk, in * 2) / 1e6;
+            const int    mblocks = (M + kp.m_chunk - 1) / kp.m_chunk;
+            const double w_bytes = (double) mblocks * in * out * 2;  // every M block reads all of W (all K segments)
+
+            std::vector<float> hdy, hdx((size_t) in * M), hdx2((size_t) in * M), hx((size_t) in * M, 0.25f);
+            make_dy(hdy, out, M, seed);
+
+            // timed runs (the first one warms up); dX poisoned before each (not timed); every output compared with
+            // the first
+            std::vector<double> t_in, t_cmp, t_out;
+            ggml_status st_bad = GGML_STATUS_SUCCESS;
+            int n_calls = 0, n_differ = 0;
+            uint64_t hash = 0;
+            for (int r = 0; r < reps + 1; r++) {
+                poison(dx);
+                const double t0 = now_ms();
+                ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
+                const double t1 = now_ms();
+                const ggml_status st = ggml_backend_graph_compute(be, g);
+                const double t2 = now_ms();
+                if (st != GGML_STATUS_SUCCESS) { st_bad = st; break; }
+                ggml_backend_tensor_get(dx, r == 0 ? hdx.data() : hdx2.data(), 0, dx_bytes);
+                const double t3 = now_ms();
+                n_calls++;
+                if (r == 0) {
+                    hash = fnv1a64(hdx.data(), dx_bytes);
+                } else {
+                    n_differ += memcmp(hdx.data(), hdx2.data(), dx_bytes) != 0;
+                    t_in.push_back(t1 - t0); t_cmp.push_back(t2 - t1); t_out.push_back(t3 - t2);
+                }
+            }
+            if (st_bad != GGML_STATUS_SUCCESS) {
+                printf("{\"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"error\": \"graph_compute %s\", "
+                       "\"pass\": false}\n", sh.name, in, out, M, status_str(st_bad));
+                fflush(stdout);
+                n_fail++;
+                ggml_backend_buffer_free(abuf);
+                ggml_free(ctx);
+                continue;
+            }
+            auto best = [](std::vector<double> v) { return *std::min_element(v.begin(), v.end()); };
+            auto med  = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+
+            // interleaved: forward MUL_MAT on the same W (if this backend runs it), then OUT_PROD again
+            const bool fwd_sup = ggml_backend_supports_op(be, y);
+            bool fwd_ok = false, int_same = false;
+            if (fwd_sup) {
+                ggml_backend_tensor_set(x, hx.data(), 0, x_bytes);
+                fwd_ok = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+                poison(dx);
+                const bool ok2 = ggml_backend_graph_compute(be, g) == GGML_STATUS_SUCCESS;
+                ggml_backend_tensor_get(dx, hdx2.data(), 0, dx_bytes);
+                int_same = fwd_ok && ok2 && memcmp(hdx.data(), hdx2.data(), dx_bytes) == 0;
+            }
+
+            // accuracy vs fp64 reference rows
+            const std::vector<int> rows = pick_rows(M, full_ref ? M : ref_rows_max);
+            std::vector<double> ref;
+            reference_rows(wf, hdy, in, out, rows, ref);
+            const errs e = compare_rows(hdx.data(), ref, rows, in);
+
+            // optional: ggml CPU backend on the same graph, full output
+            errs ec;
+            bool have_cpu = false;
+            if (cpu) {
+                ggml_context * cctx = ggml_init(ap);
+                ggml_tensor * cdy  = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, out, M);
+                ggml_tensor * cdx  = ggml_out_prod(cctx, Wc, ggml_transpose(cctx, cdy));
+                ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
+                ggml_cgraph * cg = ggml_new_graph(cctx);
+                ggml_build_forward_expand(cg, cdx);
+                ggml_backend_tensor_set(cdy, hdy.data(), 0, dy_bytes);
+                if (ggml_backend_graph_compute(cpu, cg) == GGML_STATUS_SUCCESS) {
+                    std::vector<float> cref((size_t) in * M);
+                    ggml_backend_tensor_get(cdx, cref.data(), 0, dx_bytes);
+                    ec = compare_full(hdx.data(), cref.data(), in, M);
+                    have_cpu = true;
+                }
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(cctx);
+            }
+
+            // mutated input: rewrite dY in place, the result must follow (stale-cache class)
+            std::vector<float> hdy2;
+            make_dy(hdy2, out, M, seed + 1000);
+            ggml_backend_tensor_set(dy, hdy2.data(), 0, dy_bytes);
+            poison(dx);
+            const bool mut_ok = ggml_backend_graph_compute(be, g) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(dx, hdx2.data(), 0, dx_bytes);
+            std::vector<double> ref2;
+            reference_rows(wf, hdy2, in, out, rows, ref2);
+            const errs e2 = compare_rows(hdx2.data(), ref2, rows, in);
+
+            const double flop = 2.0 * in * out * M;
+            const bool rep_same = n_differ == 0;
+            const bool ok = e.nmse <= 1e-6 && e.row_nmse <= 1e-5 && e.nonfinite == 0 && rep_same &&
+                            (!fwd_sup || int_same) && mut_ok && e2.nmse <= 1e-6 && e2.nonfinite == 0 &&
+                            (!have_cpu || (ec.nmse <= 1e-6 && ec.nonfinite == 0));
+            n_fail += !ok;
+            char cpu_s[128] = "";
+            if (have_cpu) {
+                snprintf(cpu_s, sizeof(cpu_s), ", \"cpu_nmse\": %.3e, \"cpu_row_nmse_max\": %.3e", ec.nmse, ec.row_nmse);
+            }
+            printf("{\"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"ms_in\": %.3f, \"ms_compute\": %.3f, "
+                   "\"ms_compute_med\": %.3f, \"ms_out\": %.3f, \"tflops\": %.2f, \"plan\": {\"source\": \"%s\", "
+                   "\"ksplit\": %d, \"mc\": %d, \"nc\": %d, \"mblocks\": %d, \"threads\": %d, \"act_threads\": %d, "
+                   "\"vtcm\": %d, \"vtcm_budget\": %d, \"est_ms\": %.2f}, \"w_gbps\": %.1f, \"ref_rows\": %zu, "
+                   "\"nmse\": %.3e, \"row_nmse_max\": %.3e, \"max_err_rel_rowmax\": %.3e, \"nonfinite\": %zu, "
+                   "\"calls\": %d, \"repeat_identical\": %s, \"interleaved_identical\": %s, \"mutated_nmse\": %.3e%s, "
+                   "\"hkey\": \"%s/m%d/ks%d\", \"dx_hash\": \"%016llx\", \"pass\": %s}\n",
+                   sh.name, in, out, M, best(t_in), best(t_cmp), med(t_cmp), best(t_out), flop / best(t_cmp) / 1e9,
+                   pl.from_host ? "host" : "assumed", (int) kp.k_split, (int) kp.m_chunk, (int) kp.n_chunk, mblocks,
+                   (int) kp.n_threads, (int) kp.n_act_threads, (int) kp.vtcm_size, (int) kp.vtcm_budget, est_ms,
+                   w_bytes / best(t_cmp) / 1e6, rows.size(), e.nmse, e.row_nmse, e.max_rel, e.nonfinite, n_calls,
+                   rep_same ? "true" : "false", fwd_sup ? (int_same ? "true" : "false") : "null", e2.nmse, cpu_s,
+                   sh.name, M, (int) kp.k_split, (unsigned long long) hash, ok ? "true" : "false");
+            fflush(stdout);
+
+            // probe sweep: weight DMA / conversion / no-store timings
+            if (probe) {
+                setenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW", "1", 1);
+                for (int ks : kss)
+                for (int nc : ncs) {
+                    if (nc > 0 && (nc % 64 != 0 || nc > in)) continue;
+                    for (int mode : {1, 2, 3, 0}) {
+                        char env[64];
+                        snprintf(env, sizeof(env), "%d,%d,%d", mode, nc, ks);
+                        setenv("GGML_HEXAGON_OUTPROD_PROBE", env, 1);
+                        const plan_info pp = query_plan(plan_fn, be, dx, true, in, out, M);
+                        if (pp.reject != HTP_OUTPROD_OK) {
+                            printf("{\"probe\": true, \"shape\": \"%s\", \"m\": %d, \"mode\": %d, \"ks\": %d, \"nc\": %d, "
+                                   "\"plan\": \"none\", \"reason\": \"%s\"}\n", sh.name, M, mode, ks, nc,
+                                   htp_outprod_reject_str(pp.reject));
+                            fflush(stdout);
+                            break;  // the same plan for every mode
+                        }
+                        const htp_outprod_kernel_params & pk = pp.kp;
+                        const int    pmb  = (M + pk.m_chunk - 1) / pk.m_chunk;
+                        const double pest = htp_outprod_est_ns(out, in, M, pk.k_split, pk.m_chunk, pk.n_chunk, in * 2) / 1e6;
+                        double tb = 1e30;
+                        bool pok = true;
+                        for (int r = 0; r < reps + 1; r++) {
+                            const double t1 = now_ms();
+                            if (ggml_backend_graph_compute(be, g) != GGML_STATUS_SUCCESS) { pok = false; break; }
+                            const double t2 = now_ms();
+                            if (r > 0) tb = std::min(tb, t2 - t1);
+                        }
+                        const double wb = (double) pmb * in * out * 2;
+                        printf("{\"probe\": true, \"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"mode\": %d, "
+                               "\"ksplit\": %d, \"nc\": %d, \"mc\": %d, \"mblocks\": %d, \"row_bytes\": %d, \"src_stride\": %d, "
+                               "\"window_mb\": %.1f, \"ms\": %.3f, \"est_ms\": %.2f, \"w_gbps\": %.1f, \"ok\": %s}\n",
+                               sh.name, in, out, M, mode, (int) pk.k_split, (int) pk.n_chunk, (int) pk.m_chunk, pmb,
+                               (int) pk.n_chunk * 2, in * 2, (double) pk.k_seg * in * 2 / 1048576.0, tb, pest, wb / tb / 1e6,
+                               pok ? "true" : "false");
+                        fflush(stdout);
+                        n_fail += !pok;
+                    }
+                }
+                // back to the normal op (or the --ks forced split)
+                if (ks_force > 0) {
+                    setenv("GGML_HEXAGON_OUTPROD_PROBE", ks_env, 1);
+                } else {
+                    unsetenv("GGML_HEXAGON_OUTPROD_PROBE");
+                }
+                unsetenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW");
+            }
+
+            ggml_backend_buffer_free(abuf);
+            ggml_free(ctx);
+
+            if (negative && !negative_done) {
+                n_fail += run_negative(be, plan_fn, sh, W, M, seed);
+                negative_done = true;
+            }
+        }
+
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        if (wcbuf) ggml_backend_buffer_free(wcbuf);
+        if (wcctx) ggml_free(wcctx);
+    }
+
+    printf("{\"done\": true, \"failures\": %d}\n", n_fail);
+    if (cpu) ggml_backend_free(cpu);
+    ggml_backend_free(be);
+    return n_fail ? 1 : 0;
+}
