@@ -66,7 +66,6 @@
 #include "htp/rope-ops.h"
 #include "htp/ssm-conv.h"
 #include "htp/gated-delta-net-ops.h"
-#include "htp/outprod-ops.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
 
@@ -6220,8 +6219,11 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session 
 // GGML_HEXAGON_OUTPROD_PROBE=<mode>[,<nc>[,<ksplit>]]: microbenchmark probe (enum htp_outprod_probe: 0 full op,
 // 1 weight DMA only, 2 + weight conversion, 3 everything but the output store), an optional forced N chunk (multiple of
 // 64) and an optional forced K split (1, 2, 4, 8); 0 = the solver's choice. Read on every call so that one benchmark
-// process can sweep. Unset: the normal op with the solver's plan.
+// process can sweep. Unset: the normal op with the solver's plan. Probe modes 1-3 leave dX unwritten, so they also need
+// GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1 (otherwise the mode is ignored); a warning is logged once per process.
 static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, uint32_t * ks_force) {
+    static std::atomic<bool> warned{ false };
+
     *probe    = 0;
     *nc_force = 0;
     *ks_force = 0;
@@ -6238,14 +6240,74 @@ static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, ui
             *ks_force = (uint32_t) strtoul(c + 1, NULL, 0);
         }
     }
+    const char * a     = getenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW");
+    const bool   allow = a && atoi(a) != 0;
+    if (!warned.exchange(true)) {
+        GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_OUTPROD_PROBE=%s: OUT_PROD runs a forced plan%s (benchmarks only)\n", s,
+                      *probe == 0 ? "" : allow ? " and a probe mode that does not write dX" :
+                      ", probe mode ignored (needs GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1)");
+    }
+    if (!allow) {
+        *probe = 0;
+    }
 }
+
+// Is (or will be, at the first enqueue) the buffer mapped as an extended DMA64 region? Mirrors mmap_tensor().
+static bool ggml_hexagon_buffer_maps_extended(ggml_backend_buffer_t buffer) {
+    const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(buffer->context);
+    if (sbuf->mapped) {
+        return sbuf->extended;
+    }
+    return opt_dma64 && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+// Memory checks of an OUT_PROD node, everything the DSP would otherwise reject (a sticky error, abort at synchronize)
+// or the enqueue path would crash on:
+//   bound: data, a Hexagon buffer and the tensor extra (a transposed view needs ggml_backend_view_init)
+//   128-byte aligned data; dX disjoint from dY and W
+//   dY and dX not in a WEIGHTS-usage buffer: on v81 such a buffer maps as an extended DMA64 region (dX is written by
+//   HVX, which cannot reach it; dY rows may go through 1D DMA, which truncates), and tensors set in it carry the weight
+//   flag, which exempts them from the DSP's dirty-range cache flush (the host could read a stale dX)
+// check_data: graph time, all of it. Otherwise (supports_op, tensors possibly not allocated yet): what is known.
+static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bool check_data) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    if (check_data) {
+        for (const struct ggml_tensor * t : { src0, src1, dst }) {
+            if (!t->data || !t->buffer || !t->extra || !ggml_backend_buffer_is_hexagon(t->buffer)) {
+                return HTP_OUTPROD_REJ_UNBOUND;
+            }
+        }
+    }
+    const bool have_data = src0->data && src1->data && dst->data;
+    if (have_data &&
+        (((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) & (HTP_OUTPROD_ALIGN - 1)) != 0) {
+        return HTP_OUTPROD_REJ_ALIGN;
+    }
+    for (const struct ggml_tensor * t : { src1, dst }) {
+        if (t->buffer && ggml_backend_buffer_is_hexagon(t->buffer) &&
+            (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+             ggml_hexagon_buffer_maps_extended(t->buffer) ||
+             (t->extra && (((const ggml_hexagon_tensor_extra *) t->extra)->flags & GGML_HEXAGON_TENSOR_WEIGHT) != 0))) {
+            return HTP_OUTPROD_REJ_WEIGHT_BUF;
+        }
+    }
+    if (have_data && (ggml_hexagon_tensors_overlap(dst, src1) || ggml_hexagon_tensors_overlap(dst, src0))) {
+        return HTP_OUTPROD_REJ_OVERLAP;
+    }
+    return HTP_OUTPROD_OK;
+}
+
+// set once an OUT_PROD node has been planned at graph time: cached graphs are then re-checked on a cache hit
+static std::atomic<bool> ggml_hexagon_out_prod_seen{ false };
 
 // Accepts exactly the MUL_MAT backward shape:
 //   src0 W [N = in, K = out] F16, contiguous 2D (N % 64 == 0, K % 32 == 0)
 //   src1 transposed view of a contiguous F32 dY [M][K]: ne = [M, K], nb1 = 4 (K contiguous), nb0 = row stride
 //   dst  dX [N, M] F32 contiguous
 // Everything else (generic OUT_PROD, batched/broadcast, F32 or quantized W, non-transposed b) stays unsupported.
-// check_data: also require 128-byte aligned data (graph time; supports_op may see unallocated tensors).
+// check_data: graph time, the tensors must be allocated and pass every memory check (see above).
 static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, const struct ggml_tensor * dst,
                                       bool check_data, struct htp_outprod_kernel_params * kp) {
     memset(kp, 0, sizeof(*kp));
@@ -6253,23 +6315,23 @@ static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     if (!src0 || !src1) {
-        return HTP_OUTPROD_REJ_PLAN;
+        return HTP_OUTPROD_REJ_SHAPE;
     }
 
     // the forward matmul's HMX gate (n_hmx and GGML_HEXAGON_MM_SELECT >= 2); there is no HVX OUT_PROD
     if (sess->n_hmx == 0 || opt_nhmx == 0 || opt_mm_select < 2) {
-        return HTP_OUTPROD_REJ_PLAN;
+        return HTP_OUTPROD_REJ_GATE;
     }
 
     if (src0->type != GGML_TYPE_F16) {  // N4: GGML_TYPE_Q8_0 in the repacked tile layout
         return HTP_OUTPROD_REJ_WTYPE;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return HTP_OUTPROD_REJ_PLAN;
+        return HTP_OUTPROD_REJ_DTYPE;
     }
     for (int i = 2; i < GGML_MAX_DIMS; i++) {
         if (src0->ne[i] != 1 || src1->ne[i] != 1 || dst->ne[i] != 1) {
-            return HTP_OUTPROD_REJ_PLAN;
+            return HTP_OUTPROD_REJ_RANK;
         }
     }
     if (!ggml_is_contiguous(src0)) {
@@ -6282,17 +6344,16 @@ static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, 
         return HTP_OUTPROD_REJ_DST_STRIDE;
     }
     if (src0->ne[1] != src1->ne[1] || dst->ne[0] != src0->ne[0] || dst->ne[1] != src1->ne[0]) {
-        return HTP_OUTPROD_REJ_PLAN;
+        return HTP_OUTPROD_REJ_SHAPE;
     }
     if (src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src1->ne[0] > INT32_MAX ||
         ggml_nbytes(src0) > UINT32_MAX || ggml_nbytes(src1) > UINT32_MAX || ggml_nbytes(dst) > UINT32_MAX) {
-        return HTP_OUTPROD_REJ_PLAN;  // htp_tensor sizes are 32-bit
+        return HTP_OUTPROD_REJ_SIZE;  // htp_tensor sizes are 32-bit
     }
 
-    const bool have_data = src0->data && src1->data && dst->data;
-    if ((check_data || have_data) &&
-        (((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) & (HTP_OUTPROD_ALIGN - 1)) != 0) {
-        return HTP_OUTPROD_REJ_PLAN;
+    const int rm = ggml_hexagon_out_prod_check_memory(dst, check_data);
+    if (rm != HTP_OUTPROD_OK) {
+        return rm;
     }
 
     int      probe    = 0;
@@ -7289,6 +7350,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);
     if (cache_hit) {
         nodes_ptr = &sess->cached_nodes;
+        // OUT_PROD plans were checked against the tensors' memory when the graph was cached: check it again
+        if (ggml_hexagon_out_prod_seen.load(std::memory_order_relaxed)) {
+            for (const auto & node : sess->cached_nodes) {
+                if (node.opcode == HTP_OP_OUT_PROD) {
+                    const int r = ggml_hexagon_out_prod_check_memory(node.node, true);
+                    if (r != HTP_OUTPROD_OK) {
+                        GGML_LOG_ERROR("ggml-hex: %s graph-compute OUT_PROD %s not supported: %s\n", sess->c_name(),
+                                       node.node->name, htp_outprod_reject_str(r));
+                        return GGML_STATUS_FAILED;
+                    }
+                }
+            }
+        }
     } else {
         // Tag fusable tensors in graph
         for (int i = 0; i < graph->n_nodes; i++) {
@@ -7408,7 +7482,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     (struct htp_gdn_kernel_params *)node.kernel_params
                 );
             } else if (node.opcode == HTP_OP_OUT_PROD) {
-                // reject before anything is enqueued: a DSP-side rejection would be a sticky error (abort at sync)
+                // reject before anything is enqueued: a DSP-side rejection would be a sticky error (abort at sync).
+                // There is no CPU fallback at this point: the graph fails (supports_op saw the tensors unallocated).
+                ggml_hexagon_out_prod_seen.store(true, std::memory_order_relaxed);
                 const int r = ggml_hexagon_out_prod_plan(sess, node.node, true,
                     (struct htp_outprod_kernel_params *) node.kernel_params);
                 if (r != HTP_OUTPROD_OK) {
@@ -8586,8 +8662,26 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
+// OUT_PROD plan query for tests and the training server (nputrain), through
+// ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_out_prod_plan"): the plan this backend runs for an
+// OUT_PROD node (with the session's real VTCM size and thread count), or the reason it rejects it. check_data != 0 adds
+// the graph-time memory checks (tensors allocated). kp_out points to a struct htp_outprod_kernel_params of kp_size
+// bytes (htp/outprod-ops.h; magic HTP_OUTPROD_MAGIC), filled when the result is 0. Returns enum htp_outprod_reject.
+static int ggml_backend_hexagon_out_prod_plan(ggml_backend_t backend, const struct ggml_tensor * op, int check_data,
+                                              void * kp_out, size_t kp_size) {
+    if (!backend || !ggml_backend_is_hexagon(backend) || !op || op->op != GGML_OP_OUT_PROD || !kp_out ||
+        kp_size != sizeof(struct htp_outprod_kernel_params)) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+    const auto * sess = static_cast<const ggml_hexagon_session *>(backend->context);
+    return ggml_hexagon_out_prod_plan(sess, op, check_data != 0, (struct htp_outprod_kernel_params *) kp_out);
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_hexagon_out_prod_plan") == 0) {
+        return (void *) ggml_backend_hexagon_out_prod_plan;
+    }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *) ggml_backend_hexagon_split_buffer_type;
     }

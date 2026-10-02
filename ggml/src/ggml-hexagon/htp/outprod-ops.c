@@ -82,6 +82,7 @@ static void outprod_core_dot_chunk_fp16(__fp16 * restrict output, const __fp16 *
                 const uint32_t rw = outprod_tiles_to_window_end(col_tiles);
                 n = n < ra ? n : ra;
                 n = n < rw ? n : rw;
+                n = n > 0 ? n : 1;  // a tile not 2 KB aligned (op_out_prod rejects such layouts): never loop forever
                 const uint32_t range = 2048u * n - 1;
                 asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(row_tiles), "r"(col_tiles));
                 row_tiles += n * HMX_FP16_TILE_N_ELMS;
@@ -867,6 +868,19 @@ int op_out_prod(struct htp_ops_context * octx) {
     if (L.total_bytes > ctx->vtcm_size) {
         OUTPROD_FAIL(HTP_STATUS_VTCM_TOO_SMALL, "VTCM %zu > %zu", L.total_bytes, ctx->vtcm_size);
     }
+    // HMX operands on 2 KB tile boundaries (outprod_core_dot_chunk_fp16 splits deep loads in whole tiles)
+    if (!htp_outprod_layout_tile_aligned(&L) || ((uintptr_t) ctx->vtcm_base & (HTP_OUTPROD_TILE_BYTES - 1)) != 0) {
+        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "VTCM layout not 2 KB aligned (base %p)", (void *) ctx->vtcm_base);
+    }
+    // the divisors that size the per-thread activation staging are derived here, not taken from the host; a host value
+    // that differs means a host/skel header skew
+    const struct fastdiv_values div_act  = init_fastdiv_values((uint32_t) kp->n_act_threads);
+    const struct fastdiv_values div_kseg = init_fastdiv_values(ks);
+    if (div_act.mp != kp->div_n_act_threads.mp || div_act.l != kp->div_n_act_threads.l || div_kseg.mp != kp->div_kseg.mp ||
+        div_kseg.l != kp->div_kseg.l) {
+        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "fastdiv params differ from the DSP's (act-thr %d k_seg %u)",
+                     (int) kp->n_act_threads, ks);
+    }
 
     // multi-session groups split the tokens like the forward matmul (matmul-ops.c:4351-4358)
     uint32_t m_start = 0, m_rows = m;
@@ -930,8 +944,8 @@ int op_out_prod(struct htp_ops_context * octx) {
             // 1. activation tiles of this pass (the staging buffer overlaps group B: no weight window is in flight)
             if (do_act) {
                 const dma_addr_t act_seg = act_base + ((dma_addr_t) mr * act_stride + (dma_addr_t) s * ks) * sizeof(float);
-                if (!outprod_act_threaded(ctx, v_act, act_seg, rows, ks, act_stride, n_act_threads,
-                                          &kp->div_n_act_threads, &kp->div_kseg, v_actf, L.act_f32_bytes)) {
+                if (!outprod_act_threaded(ctx, v_act, act_seg, rows, ks, act_stride, n_act_threads, &div_act, &div_kseg,
+                                          v_actf, L.act_f32_bytes)) {
                     FARF(ERROR, "out-prod: activation DMA failed");
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;

@@ -21,6 +21,12 @@
 // partial can never hide inside a finite f32 sum (the client re-runs rows with non-finite or |x| >= 65504 outputs).
 // S = 1 keeps the single-rounding path unchanged.
 //
+// Output range: HMX writes fp16, so like the HMX forward MUL_MAT this op cannot return |dX| > 65504 (segment partials
+// included). Out-of-range results come back non-finite (hexagon-sim: overflow -> 0x7fff NaN or inf; never saturated to
+// a finite value), and with S > 1 a partial at +-65504 is also flagged +inf. Where the CPU backend returns a finite
+// value, this backend returns inf/NaN. Callers keep |dX| well inside the fp16 range (the training client scales dY rows
+// by powers of two) and re-run rows whose output is non-finite or has |x| >= 65504.
+//
 // This header is shared by the host (supports_op / precompute) and the DSP (validation, VTCM layout), so the host can
 // never accept a plan the DSP rejects. It does not touch the MUL_MAT structures in matmul-ops.h.
 
@@ -73,7 +79,7 @@ enum htp_outprod_probe {
     HTP_OUTPROD_PROBE_COUNT
 };
 
-// Shape / stride rejections (host log and DSP FARF); 0 = supported
+// Rejections (host log and DSP FARF); 0 = supported. Host-only codes come after REJ_PLAN.
 enum htp_outprod_reject {
     HTP_OUTPROD_OK = 0,
     HTP_OUTPROD_REJ_WTYPE,      // weight type not implemented (F16 only; Q8_0 in N4)
@@ -85,6 +91,16 @@ enum htp_outprod_reject {
     HTP_OUTPROD_REJ_DST_STRIDE, // dX row stride < N or not a multiple of 32 floats
     HTP_OUTPROD_REJ_VTCM,       // no plan fits the VTCM budget (or the forced chunk / split is not possible)
     HTP_OUTPROD_REJ_PLAN,       // kernel params inconsistent (DSP side)
+    HTP_OUTPROD_REJ_GATE,       // HMX not available or disabled (n_hmx, GGML_HEXAGON_NHMX, GGML_HEXAGON_MM_SELECT < 2)
+    HTP_OUTPROD_REJ_DTYPE,      // src1 (dY^T) or dst (dX) not F32
+    HTP_OUTPROD_REJ_RANK,       // a tensor with more than 2 dimensions (batched / broadcast OUT_PROD)
+    HTP_OUTPROD_REJ_SHAPE,      // ne of W, dY^T and dX do not form dX[N, M] = W[N, K] x dY^T[M, K]
+    HTP_OUTPROD_REJ_SIZE,       // a size beyond the 32-bit htp_tensor fields
+    HTP_OUTPROD_REJ_ALIGN,      // tensor data not 128-byte aligned
+    HTP_OUTPROD_REJ_UNBOUND,    // tensor without data, buffer or extra, or not in a Hexagon buffer (view_init missing?)
+    HTP_OUTPROD_REJ_WEIGHT_BUF, // dY or dX in a WEIGHTS-usage buffer: an extended (DMA64) mapping on v81, which HVX
+                                // cannot write and 1D DMA truncates, and weight-flagged tensors get no DSP cache flush
+    HTP_OUTPROD_REJ_OVERLAP,    // dX overlaps dY or W
 };
 
 // Op-specific kernel params, carried in htp_op_desc.kernel_params (128 bytes). Separate from htp_mm_kernel_params,
@@ -132,6 +148,15 @@ static inline const char * htp_outprod_reject_str(int r) {
         case HTP_OUTPROD_REJ_DST_STRIDE: return "dX row stride";
         case HTP_OUTPROD_REJ_VTCM:       return "no VTCM plan";
         case HTP_OUTPROD_REJ_PLAN:       return "inconsistent plan";
+        case HTP_OUTPROD_REJ_GATE:       return "HMX off (n_hmx, GGML_HEXAGON_NHMX or GGML_HEXAGON_MM_SELECT < 2)";
+        case HTP_OUTPROD_REJ_DTYPE:      return "dY or dX not F32";
+        case HTP_OUTPROD_REJ_RANK:       return "more than 2 dimensions";
+        case HTP_OUTPROD_REJ_SHAPE:      return "shapes of W, dY^T and dX do not match";
+        case HTP_OUTPROD_REJ_SIZE:       return "tensor larger than 4 GB";
+        case HTP_OUTPROD_REJ_ALIGN:      return "tensor data not 128-byte aligned";
+        case HTP_OUTPROD_REJ_UNBOUND:    return "tensor not bound to a Hexagon buffer (ggml_backend_view_init missing?)";
+        case HTP_OUTPROD_REJ_WEIGHT_BUF: return "dY or dX in a WEIGHTS-usage buffer (DMA64 mapping, no DSP cache flush)";
+        case HTP_OUTPROD_REJ_OVERLAP:    return "dX overlaps dY or W";
         default:                         return "unknown";
     }
 }
@@ -232,6 +257,14 @@ static inline bool htp_outprod_layout_build(struct htp_outprod_vtcm_layout * L, 
 
     L->total_bytes = off_b + hex_smax(group_b, L->act_f32_bytes);
     return true;
+}
+
+// Every HMX operand buffer starts on a 2 KB tile boundary (the DSP checks this with the VTCM base: the HMX loop splits
+// its deep loads at 1 MB boundaries in whole tiles)
+static inline bool htp_outprod_layout_tile_aligned(const struct htp_outprod_vtcm_layout * L) {
+    const size_t t = HTP_OUTPROD_TILE_BYTES - 1;
+    return ((L->off_scales | L->off_act | L->off_act_f32 | L->off_wraw[0] | L->off_wraw[1] | L->off_wtile[0] |
+             L->off_wtile[1] | L->off_out[0] | L->off_out[1]) & t) == 0;
 }
 
 // Weight-window DMA bandwidth estimate (MB/s = bytes/us) by row width and window address span (see the time model)
