@@ -5547,6 +5547,20 @@ struct test_out_prod_dx : public test_case {
     }
 };
 
+// The generic OUT_PROD test at the frozen-weight backward shape (W in a plain buffer, uniform data) with the backward
+// cases' gate (NMSE <= 1e-6) instead of test_out_prod's 5e-4: backends that take this shape must be that accurate.
+struct test_out_prod_tight : public test_out_prod {
+    using test_out_prod::test_out_prod;
+
+    std::string vars() override {
+        return test_out_prod::vars() + ",gate=1e-6";
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -10560,10 +10574,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 9216, m));
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 9216, 2560, m));
     }
-    // the same shape through the generic test (W in a plain buffer, uniform data, NMSE 5e-4), and near misses that
-    // must stay unsupported on backends that only take the backward shape: in % 64 != 0, out % 32 != 0, F32 or F16 b,
-    // F32 a, batched
-    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
+    // the same shape through the generic test (W in a plain buffer, uniform data; gate 1e-6 like the cases above), and
+    // near misses that must stay unsupported on backends that only take the backward shape: in % 64 != 0,
+    // out % 32 != 0, F32 or F16 b, F32 a, batched
+    test_cases.emplace_back(new test_out_prod_tight(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2592, 33, 4096, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4112, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F16, 2560, 33, 4096, {1, 1}, {1, 1}, true));
@@ -11402,14 +11416,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
-    // frozen-weight input gradient dX = out_prod(W, transpose(dY)), Qwen3.5-4B GDN F16 shapes (nputrain)
-    for (int64_t m : {429, 840, 2048}) {
-        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 8192, m));
-        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
-        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
-        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 32, m));
-    }
-
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -11874,6 +11880,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // frozen-weight input gradient dX = out_prod(W, transpose(dY)), Qwen3.5-4B GDN F16 shapes (nputrain); last, so that
+    // the order and duration of the existing perf cases do not change
+    for (int64_t m : {429, 840, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 8192, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 32, m));
+    }
 
     return test_cases;
 }
