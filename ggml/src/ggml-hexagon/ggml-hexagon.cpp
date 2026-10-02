@@ -66,6 +66,7 @@
 #include "htp/rope-ops.h"
 #include "htp/ssm-conv.h"
 #include "htp/gated-delta-net-ops.h"
+#include "htp/outprod-ops.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
 
@@ -6212,6 +6213,102 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session 
     return true;
 }
 
+// ** OUT_PROD (nputrain): the frozen-weight input gradient dX = ggml_out_prod(W, ggml_transpose(dY)) on HMX.
+// The VTCM plan comes from htp/outprod-ops.h, which the DSP uses to rebuild and check it, so supports_op never accepts a
+// plan the DSP rejects. MUL_MAT's eligibility check is not reused: it rejects nb0 > nb1, which is exactly our src1.
+
+// GGML_HEXAGON_OUTPROD_PROBE=<mode>[,<nc>]: microbenchmark probe (enum htp_outprod_probe: 1 weight DMA only,
+// 2 + weight conversion, 3 everything but the output store) and an optional forced N chunk (multiple of 64).
+// Read on every call so that one benchmark process can sweep modes. Unset or 0: the normal op.
+static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force) {
+    *probe    = 0;
+    *nc_force = 0;
+    const char * s = getenv("GGML_HEXAGON_OUTPROD_PROBE");
+    if (!s || !*s) {
+        return;
+    }
+    *probe = atoi(s);
+    const char * c = strchr(s, ',');
+    if (c) {
+        *nc_force = (uint32_t) strtoul(c + 1, NULL, 0);
+    }
+}
+
+// Accepts exactly the MUL_MAT backward shape:
+//   src0 W [N = in, K = out] F16, contiguous 2D (N % 64 == 0, K % 32 == 0)
+//   src1 transposed view of a contiguous F32 dY [M][K]: ne = [M, K], nb1 = 4 (K contiguous), nb0 = row stride
+//   dst  dX [N, M] F32 contiguous
+// Everything else (generic OUT_PROD, batched/broadcast, F32 or quantized W, non-transposed b) stays unsupported.
+// check_data: also require 128-byte aligned data (graph time; supports_op may see unallocated tensors).
+static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, const struct ggml_tensor * dst,
+                                      bool check_data, struct htp_outprod_kernel_params * kp) {
+    memset(kp, 0, sizeof(*kp));
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    if (!src0 || !src1) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+
+    // the forward matmul's HMX gate (n_hmx and GGML_HEXAGON_MM_SELECT >= 2); there is no HVX OUT_PROD
+    if (sess->n_hmx == 0 || opt_nhmx == 0 || opt_mm_select < 2) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+
+    if (src0->type != GGML_TYPE_F16) {  // N4: GGML_TYPE_Q8_0 in the repacked tile layout
+        return HTP_OUTPROD_REJ_WTYPE;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+    for (int i = 2; i < GGML_MAX_DIMS; i++) {
+        if (src0->ne[i] != 1 || src1->ne[i] != 1 || dst->ne[i] != 1) {
+            return HTP_OUTPROD_REJ_PLAN;
+        }
+    }
+    if (!ggml_is_contiguous(src0)) {
+        return HTP_OUTPROD_REJ_W_STRIDE;
+    }
+    if (src1->nb[1] != sizeof(float) || src1->nb[0] % sizeof(float) != 0) {
+        return HTP_OUTPROD_REJ_ACT_STRIDE;
+    }
+    if (!ggml_is_contiguous(dst)) {
+        return HTP_OUTPROD_REJ_DST_STRIDE;
+    }
+    if (src0->ne[1] != src1->ne[1] || dst->ne[0] != src0->ne[0] || dst->ne[1] != src1->ne[0]) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+    if (src0->ne[0] > INT32_MAX || src0->ne[1] > INT32_MAX || src1->ne[0] > INT32_MAX ||
+        ggml_nbytes(src0) > UINT32_MAX || ggml_nbytes(src1) > UINT32_MAX || ggml_nbytes(dst) > UINT32_MAX) {
+        return HTP_OUTPROD_REJ_PLAN;  // htp_tensor sizes are 32-bit
+    }
+
+    const bool have_data = src0->data && src1->data && dst->data;
+    if ((check_data || have_data) &&
+        (((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) & (HTP_OUTPROD_ALIGN - 1)) != 0) {
+        return HTP_OUTPROD_REJ_PLAN;
+    }
+
+    int      probe    = 0;
+    uint32_t nc_force = 0;
+    ggml_hexagon_out_prod_probe_env(&probe, &nc_force);
+
+    return htp_outprod_make_params(kp, HTP_TYPE_F16, (uint32_t) src0->ne[1], (uint32_t) src0->ne[0],
+                                   (uint32_t) src1->ne[0], (uint32_t) src0->nb[1], (uint32_t) (src1->nb[0] / sizeof(float)),
+                                   (uint32_t) (dst->nb[1] / sizeof(float)), sess->n_threads, (size_t) sess->vtcm_size,
+                                   probe, nc_force);
+}
+
+static bool ggml_hexagon_supported_out_prod(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+    struct htp_outprod_kernel_params kp;
+    const int r = ggml_hexagon_out_prod_plan(sess, op, false, &kp);
+    if (r != HTP_OUTPROD_OK) {
+        HEX_VERBOSE("ggml-hex: %s supported OUT_PROD: no (%s)\n", sess->c_name(), htp_outprod_reject_str(r));
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_hexagon_supported_binary(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
@@ -6875,6 +6972,7 @@ static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
         case GGML_OP_MUL_MAT:         return HTP_OP_MUL_MAT;
         case GGML_OP_MUL_MAT_ID:      return HTP_OP_MUL_MAT_ID;
+        case GGML_OP_OUT_PROD:        return HTP_OP_OUT_PROD;
         case GGML_OP_MUL:             return HTP_OP_MUL;
         case GGML_OP_ADD:             return HTP_OP_ADD;
         case GGML_OP_ADD_ID:          return HTP_OP_ADD_ID;
@@ -7303,6 +7401,15 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     node.node,
                     (struct htp_gdn_kernel_params *)node.kernel_params
                 );
+            } else if (node.opcode == HTP_OP_OUT_PROD) {
+                // reject before anything is enqueued: a DSP-side rejection would be a sticky error (abort at sync)
+                const int r = ggml_hexagon_out_prod_plan(sess, node.node, true,
+                    (struct htp_outprod_kernel_params *) node.kernel_params);
+                if (r != HTP_OUTPROD_OK) {
+                    GGML_LOG_ERROR("ggml-hex: %s graph-compute OUT_PROD %s not supported: %s\n", sess->c_name(),
+                                   node.node->name, htp_outprod_reject_str(r));
+                    return GGML_STATUS_FAILED;
+                }
             }
             computed_nodes.push_back(std::move(node));
         }
@@ -8078,6 +8185,10 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
 
         case GGML_OP_MUL_MAT_ID:
             supp = ggml_hexagon_supported_mul_mat_id(sess, op);
+            break;
+
+        case GGML_OP_OUT_PROD:
+            supp = ggml_hexagon_supported_out_prod(sess, op);
             break;
 
         case GGML_OP_ADD_ID:

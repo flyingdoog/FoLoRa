@@ -109,6 +109,7 @@ enum htp_op_code {
     HTP_OP_MDEV_GROUP,
     HTP_OP_ROLL,
     HTP_OP_MUL_MAT_NX_SWIGLU,   // MUL_MAT_NX (gate, up) + SWIGLU in the HMX epilogue: src[0] gate, src[1] up, src[2] x
+    HTP_OP_OUT_PROD,            // dX = out_prod(W, transpose(dY)) on HMX (htp_outprod_kernel_params, outprod-ops.h)
 
     HTP_OP_INVALID
 };

@@ -1006,6 +1006,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_MUL_MAT_NX_SWIGLU:
             return op_matmul_nx_swiglu(octx);
 
+        case HTP_OP_OUT_PROD:
+            return op_out_prod(octx);
+
         case HTP_OP_MUL:
         case HTP_OP_ADD:
         case HTP_OP_SUB:
