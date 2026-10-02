@@ -370,8 +370,9 @@ struct htp_opformat {
             snprintf(str, max_size, "vtcm %u", (unsigned int) kparams->vtcm_size);
         } else if (node.opcode == HTP_OP_OUT_PROD) {
             const auto * kparams = (const struct htp_outprod_kernel_params *) node.kernel_params;
-            snprintf(str, max_size, "hmx-outprod mc %d nc %d act-thr %d probe %d vtcm %d", (int) kparams->m_chunk,
-                     (int) kparams->n_chunk, (int) kparams->n_act_threads, (int) kparams->probe, (int) kparams->vtcm_size);
+            snprintf(str, max_size, "hmx-outprod ksplit %d mc %d nc %d act-thr %d probe %d vtcm %d", (int) kparams->k_split,
+                     (int) kparams->m_chunk, (int) kparams->n_chunk, (int) kparams->n_act_threads, (int) kparams->probe,
+                     (int) kparams->vtcm_size);
         } else {
             snprintf(str, max_size, "----");
         }

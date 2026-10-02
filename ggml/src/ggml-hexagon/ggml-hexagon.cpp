@@ -6217,12 +6217,14 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session 
 // The VTCM plan comes from htp/outprod-ops.h, which the DSP uses to rebuild and check it, so supports_op never accepts a
 // plan the DSP rejects. MUL_MAT's eligibility check is not reused: it rejects nb0 > nb1, which is exactly our src1.
 
-// GGML_HEXAGON_OUTPROD_PROBE=<mode>[,<nc>]: microbenchmark probe (enum htp_outprod_probe: 1 weight DMA only,
-// 2 + weight conversion, 3 everything but the output store) and an optional forced N chunk (multiple of 64).
-// Read on every call so that one benchmark process can sweep modes. Unset or 0: the normal op.
-static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force) {
+// GGML_HEXAGON_OUTPROD_PROBE=<mode>[,<nc>[,<ksplit>]]: microbenchmark probe (enum htp_outprod_probe: 0 full op,
+// 1 weight DMA only, 2 + weight conversion, 3 everything but the output store), an optional forced N chunk (multiple of
+// 64) and an optional forced K split (1, 2, 4, 8); 0 = the solver's choice. Read on every call so that one benchmark
+// process can sweep. Unset: the normal op with the solver's plan.
+static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, uint32_t * ks_force) {
     *probe    = 0;
     *nc_force = 0;
+    *ks_force = 0;
     const char * s = getenv("GGML_HEXAGON_OUTPROD_PROBE");
     if (!s || !*s) {
         return;
@@ -6231,6 +6233,10 @@ static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force) {
     const char * c = strchr(s, ',');
     if (c) {
         *nc_force = (uint32_t) strtoul(c + 1, NULL, 0);
+        c = strchr(c + 1, ',');
+        if (c) {
+            *ks_force = (uint32_t) strtoul(c + 1, NULL, 0);
+        }
     }
 }
 
@@ -6290,13 +6296,13 @@ static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, 
     }
 
     int      probe    = 0;
-    uint32_t nc_force = 0;
-    ggml_hexagon_out_prod_probe_env(&probe, &nc_force);
+    uint32_t nc_force = 0, ks_force = 0;
+    ggml_hexagon_out_prod_probe_env(&probe, &nc_force, &ks_force);
 
     return htp_outprod_make_params(kp, HTP_TYPE_F16, (uint32_t) src0->ne[1], (uint32_t) src0->ne[0],
                                    (uint32_t) src1->ne[0], (uint32_t) src0->nb[1], (uint32_t) (src1->nb[0] / sizeof(float)),
                                    (uint32_t) (dst->nb[1] / sizeof(float)), sess->n_threads, (size_t) sess->vtcm_size,
-                                   probe, nc_force);
+                                   probe, nc_force, ks_force);
 }
 
 static bool ggml_hexagon_supported_out_prod(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {

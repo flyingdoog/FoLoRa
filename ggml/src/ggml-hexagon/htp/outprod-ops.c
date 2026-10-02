@@ -5,13 +5,14 @@
 
 // HTP_OP_OUT_PROD: dX = dY * W on HMX (the frozen-weight input gradient of LoRA training), see outprod-ops.h.
 //
-// Pipeline per M block (copy of the forward HMX 2D skeleton, matmul-ops.c hmx_mm_2d_f32, with three changes:
-// the weight window DMA, the weight converter and the N-chunk addressing):
-//   1. dY rows [mr, mr + mc) -> fp16 activation tiles [mc/32][K/32] (forward activation path, k := out)
+// Pipeline per M block and K segment (copy of the forward HMX 2D skeleton, matmul-ops.c hmx_mm_2d_f32, with three
+// changes: the weight window DMA, the weight converter and the N-chunk addressing; plus the K split):
+//   1. dY rows [mr, mr + mc), columns of segment s -> fp16 activation tiles [mc/32][ks/32] (forward activation path)
 //   2. for each N chunk of nc columns (double-buffered):
-//        2D DMA of the W window [K rows][nc cols] (row nc*2 bytes, source stride in*2) into VTCM
-//        hmx_interleave_cols_to_tiles -> weight tiles [nc/32][K/32] of [k-pair][n][2] (threads over 32-row tiles)
-//        HMX job (whole K in the accumulator), overlapped with the fp16 -> f32 store of the previous chunk
+//        2D DMA of the W window [ks rows of segment s][nc cols] (row nc*2 bytes, source stride in*2) into VTCM
+//        hmx_interleave_cols_to_tiles -> weight tiles [nc/32][ks/32] of [k-pair][n][2] (threads over 32-row tiles)
+//        HMX job (whole segment in the accumulator), overlapped with the store of the previous chunk: fp16 -> f32
+//        (no split), or with saturation flags, stored (s = 0) or added in f32 to dX (s > 0)
 //
 // The static helpers marked "copy of" duplicate matmul-ops.c / hmx-mm-kernels-tiled.h statics (renamed outprod_*,
 // src2 paths removed, DMA push results checked) so that the MUL_MAT objects stay byte-identical. They are to be moved
@@ -540,6 +541,95 @@ static void outprod_out_col_chunk(float * restrict dst, const __fp16 * restrict 
     }
 }
 
+// K-split output store (new): like outprod_out_col_chunk, but the fp16 partial of one K segment is either stored
+// (accumulate = false, first segment) or added in f32 to what dX holds (accumulate = true, later segments), and every
+// element whose fp16 partial is +-65504 or non-finite (|bits| > 0x7bfe) is written as +inf. A saturated partial thus
+// stays visible after the f32 sum of the segments (inf + finite = inf; inf - inf = NaN: still non-finite).
+// Lane mapping: tile vector halfword 2c is row r, 2c + 1 is row r + 1; Q6_Wqf32_vmpy_VhfVhf puts the even halfwords
+// in the low vector (word c = halfword 2c, the low half of word c) and the odd ones in the high vector.
+static void outprod_out_col_chunk_split(float * dst, const __fp16 * restrict vtcm_src, uint32_t start_row,
+                                        uint32_t n_rows, uint32_t c_len, uint32_t total_n_cols, uint32_t dst_stride,
+                                        uint32_t dst_cols, bool accumulate) {
+    const size_t tile_row_stride = (total_n_cols / HMX_FP16_TILE_N_COLS) * HMX_FP16_TILE_N_ELMS;
+
+    const HVX_Vector one      = hvx_vec_splat_f16(1.0);
+    const HVX_Vector abs_h    = Q6_V_vsplat_R(0x7fff7fff);
+    const HVX_Vector sat_h    = Q6_V_vsplat_R(0x7bfe7bfe);
+    const HVX_Vector lo_half  = Q6_V_vsplat_R(0x0000ffff);
+    const HVX_Vector hi_half  = Q6_V_vsplat_R((int) 0xffff0000);
+    const HVX_Vector all_ones = Q6_V_vsplat_R(-1);
+    const HVX_Vector zero     = Q6_V_vzero();
+    const HVX_Vector inf      = Q6_V_vsplat_R(0x7f800000);
+
+    const size_t limit_c = hex_smin(c_len, dst_cols);
+
+    for (size_t r = 0; r < n_rows; r += 2) {
+        const size_t   r_idx0          = start_row + r + 0;
+        const size_t   r0              = r_idx0 / HMX_FP16_TILE_N_ROWS;
+        const size_t   r1              = (r_idx0 % HMX_FP16_TILE_N_ROWS) / 2;
+        const __fp16 * row_base        = vtcm_src + r0 * tile_row_stride;
+        float *        output_row_base = dst + r * dst_stride;
+        const bool     has_row1        = r + 1 < n_rows;
+
+        for (size_t c = 0; c < limit_c; c += HMX_FP16_TILE_N_COLS) {
+            const size_t   valid_c = hex_smin(limit_c - c, HMX_FP16_TILE_N_COLS);
+            const size_t   c0      = c / HMX_FP16_TILE_N_COLS;
+            const __fp16 * tile    = row_base + c0 * HMX_FP16_TILE_N_ELMS;
+            HVX_Vector     v       = ((const HVX_Vector *) tile)[r1];
+            HVX_VectorPair vp      = Q6_Wqf32_vmpy_VhfVhf(v, one);
+
+            // saturation flags per halfword -> per word of the low (row r) and high (row r + 1) vectors
+            const HVX_VectorPred qh = Q6_Q_vcmp_gt_VhVh(Q6_V_vand_VV(v, abs_h), sat_h);
+            const HVX_Vector     fh = Q6_V_vmux_QVV(qh, all_ones, zero);
+            const HVX_VectorPred q0 = Q6_Q_not_Q(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(fh, lo_half), zero));
+            const HVX_VectorPred q1 = Q6_Q_not_Q(Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(fh, hi_half), zero));
+
+            float *    p0 = output_row_base + c;
+            HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+            if (accumulate) {
+                o0 = hvx_vec_add_f32_f32(o0, hvx_vmemu(p0));
+            }
+            o0 = Q6_V_vmux_QVV(q0, inf, o0);
+            if (valid_c == HMX_FP16_TILE_N_COLS) {
+                hvx_vmemu(p0) = o0;
+            } else {
+                hvx_vec_store_u(p0, valid_c * sizeof(float), o0);
+            }
+
+            if (has_row1) {
+                float *    p1 = p0 + dst_stride;
+                HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+                if (accumulate) {
+                    o1 = hvx_vec_add_f32_f32(o1, hvx_vmemu(p1));
+                }
+                o1 = Q6_V_vmux_QVV(q1, inf, o1);
+                if (valid_c == HMX_FP16_TILE_N_COLS) {
+                    hvx_vmemu(p1) = o1;
+                } else {
+                    hvx_vec_store_u(p1, valid_c * sizeof(float), o1);
+                }
+            }
+        }
+    }
+}
+
+enum outprod_store_mode {
+    OUTPROD_STORE_PLAIN = 0,  // no K split: fp16 -> f32 (the forward's output path)
+    OUTPROD_STORE_FIRST = 1,  // first K segment: store with saturation flags
+    OUTPROD_STORE_ACC   = 2,  // later K segments: add in f32 with saturation flags
+};
+
+static inline void outprod_out_block(float * dst, const __fp16 * vtcm_src, uint32_t start_row, uint32_t n_rows,
+                                     uint32_t c_len, uint32_t total_n_cols, uint32_t dst_stride, uint32_t dst_cols,
+                                     int mode) {
+    if (mode == OUTPROD_STORE_PLAIN) {
+        outprod_out_col_chunk(dst, vtcm_src, start_row, n_rows, c_len, total_n_cols, dst_stride, dst_cols);
+    } else {
+        outprod_out_col_chunk_split(dst, vtcm_src, start_row, n_rows, c_len, total_n_cols, dst_stride, dst_cols,
+                                    mode == OUTPROD_STORE_ACC);
+    }
+}
+
 typedef struct {
     struct htp_thread_trace * traces;
     float *                   dst;
@@ -550,6 +640,7 @@ typedef struct {
     uint32_t                  dst_cols;
     uint32_t                  n_tasks;
     uint32_t                  rows_per_task;
+    int                       mode;  // enum outprod_store_mode
     struct fastdiv_values     n_threads_div;
 } outprod_out_state_t;
 
@@ -574,8 +665,8 @@ static void outprod_out_col_worker(unsigned int n, unsigned int i, void * data) 
 
     int chunk_dst_cols = (int) st->dst_cols - (int) c_first;
     if (chunk_dst_cols > 0) {
-        outprod_out_col_chunk(st->dst + c_first, st->vtcm_src + b_first * HMX_FP16_TILE_N_ELMS, 0, st->n_rows, c_len,
-                              st->n_cols, st->dst_stride, (uint32_t) chunk_dst_cols);
+        outprod_out_block(st->dst + c_first, st->vtcm_src + b_first * HMX_FP16_TILE_N_ELMS, 0, st->n_rows, c_len,
+                          st->n_cols, st->dst_stride, (uint32_t) chunk_dst_cols, st->mode);
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, c_first);
@@ -590,15 +681,15 @@ static void outprod_out_row_worker(unsigned int n, unsigned int i, void * data) 
     for (unsigned int task_id = i; task_id < st->n_tasks; task_id += n) {
         const uint32_t row0  = task_id * st->rows_per_task;
         const uint32_t nrows = hex_smin(st->n_rows - row0, st->rows_per_task);
-        outprod_out_col_chunk(st->dst + (size_t) row0 * st->dst_stride, st->vtcm_src, row0, nrows, st->n_cols,
-                              st->n_cols, st->dst_stride, st->dst_cols);
+        outprod_out_block(st->dst + (size_t) row0 * st->dst_stride, st->vtcm_src, row0, nrows, st->n_cols, st->n_cols,
+                          st->dst_stride, st->dst_cols, st->mode);
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i * st->rows_per_task);
 }
 
-// Copy of transfer_output_chunk_threaded (matmul-ops.c:2672-2722), no src2.
+// Copy of transfer_output_chunk_threaded (matmul-ops.c:2672-2722), no src2; mode: enum outprod_store_mode.
 static void outprod_out_threaded(struct htp_context * ctx, float * dst, const __fp16 * vtcm_src, uint32_t n_rows,
-                                 uint32_t n_cols, uint32_t dst_stride, uint32_t dst_cols, uint32_t n_threads) {
+                                 uint32_t n_cols, uint32_t dst_stride, uint32_t dst_cols, uint32_t n_threads, int mode) {
     if (n_rows == 0) {
         return;
     }
@@ -611,6 +702,7 @@ static void outprod_out_threaded(struct htp_context * ctx, float * dst, const __
     st.n_cols     = n_cols;
     st.dst_stride = dst_stride;
     st.dst_cols   = dst_cols;
+    st.mode       = mode;
 
     const uint32_t n_blocks = n_cols / 32;
     if (n_threads > 1 && n_blocks >= n_threads) {
@@ -759,8 +851,14 @@ int op_out_prod(struct htp_ops_context * octx) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "unaligned tensor data");
     }
 
+    const uint32_t S  = (uint32_t) kp->k_split;
+    const uint32_t ks = (uint32_t) kp->k_seg;
+    if (!htp_outprod_split_valid(k, S) || ks * S != k) {
+        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "bad K split %u x %u (k %u)", S, ks, k);
+    }
+
     struct htp_outprod_vtcm_layout L;
-    if (!htp_outprod_layout_build(&L, kp->wtype, k, mc, nc, (uint32_t) kp->n_act_threads)) {
+    if (!htp_outprod_layout_build(&L, kp->wtype, ks, mc, nc, (uint32_t) kp->n_act_threads)) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "layout");
     }
     if (L.total_bytes != (size_t) kp->vtcm_size) {
@@ -809,10 +907,10 @@ int op_out_prod(struct htp_ops_context * octx) {
     float * const    dst_base = (float *) (uintptr_t) dst->data + (size_t) m_start * dst_stride;
 
     const uint32_t n_chunks  = (n + nc - 1) / nc;
-    const uint32_t n_k_tiles = k / HMX_FP16_TILE_N_COLS;
+    const uint32_t n_k_tiles = ks / HMX_FP16_TILE_N_COLS;
 
-    FARF(HIGH, "out-prod: m %u (rows %u from %u) k %u n %u mc %u nc %u act-thr %u thr %u vtcm %zu/%zu probe %d", m, m_rows,
-         m_start, k, n, mc, nc, n_act_threads, n_threads, L.total_bytes, ctx->vtcm_size, probe);
+    FARF(HIGH, "out-prod: m %u (rows %u from %u) k %u = %u x %u n %u mc %u nc %u act-thr %u thr %u vtcm %zu/%zu probe %d", m,
+         m_rows, m_start, k, S, ks, n, mc, nc, n_act_threads, n_threads, L.total_bytes, ctx->vtcm_size, probe);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -821,90 +919,102 @@ int op_out_prod(struct htp_ops_context * octx) {
     int               status      = HTP_STATUS_OK;
 
     for (uint32_t mr = 0; mr < m_rows && status == HTP_STATUS_OK; mr += mc) {
-        const uint32_t rows = hex_smin(m_rows - mr, mc);
+        const uint32_t rows    = hex_smin(m_rows - mr, mc);
+        float * const  dst_blk = dst_base + (size_t) mr * dst_stride;
 
-        // 1. activation tiles of this M block (the staging buffer overlaps group B: no weight window is in flight)
-        if (do_act) {
-            if (!outprod_act_threaded(ctx, v_act, act_base + (dma_addr_t) mr * act_stride * sizeof(float), rows, k,
-                                      act_stride, n_act_threads, &kp->div_n_act_threads, &kp->div_k, v_actf,
-                                      L.act_f32_bytes)) {
-                FARF(ERROR, "out-prod: activation DMA failed");
-                status = HTP_STATUS_INTERNAL_ERR;
-                break;
-            }
-        }
+        // one pass per K segment: dY columns and W rows [s * ks, (s + 1) * ks)
+        for (uint32_t s = 0; s < S && status == HTP_STATUS_OK; s++) {
+            const int        mode  = S == 1 ? OUTPROD_STORE_PLAIN : (s == 0 ? OUTPROD_STORE_FIRST : OUTPROD_STORE_ACC);
+            const dma_addr_t w_seg = w_base + (dma_addr_t) s * ks * w_row_bytes;
 
-        // 2. prologue: windows 0 and 1
-        if (!outprod_push_window(wq, v_wraw[0], w_base, 0, hex_smin(n, nc), k, w_row_bytes) ||
-            (n_chunks > 1 && !outprod_push_window(wq, v_wraw[1], w_base, nc, hex_smin(n - nc, nc), k, w_row_bytes))) {
-            FARF(ERROR, "out-prod: weight DMA push failed");
-            status = HTP_STATUS_INTERNAL_ERR;
-            break;
-        }
-
-        // 3. pop W_i -> convert W_i -> push W_{i+2} -> HMX C_i -> wait C_{i-1}, store D_{i-1}
-        for (uint32_t i = 0; i < n_chunks; ++i) {
-            const uint32_t nc0  = i * nc;
-            const uint32_t cols = hex_smin(n - nc0, nc);
-
-            void * raw = (void *) (uintptr_t) dma_queue_pop(wq).dst;
-            if (!raw) {
-                FARF(ERROR, "out-prod: weight DMA pop returned nothing");
-                status = HTP_STATUS_INTERNAL_ERR;
-                break;
-            }
-
-            if (do_conv) {
-                outprod_wconv_threaded(ctx, v_wtile[i % 2], (const __fp16 *) raw, k, cols, n_threads);
-            }
-
-            if (i + 2 < n_chunks) {
-                const uint32_t nc2 = (i + 2) * nc;
-                if (!outprod_push_window(wq, raw, w_base, nc2, hex_smin(n - nc2, nc), k, w_row_bytes)) {
-                    FARF(ERROR, "out-prod: weight DMA push failed");
+            // 1. activation tiles of this pass (the staging buffer overlaps group B: no weight window is in flight)
+            if (do_act) {
+                const dma_addr_t act_seg = act_base + ((dma_addr_t) mr * act_stride + (dma_addr_t) s * ks) * sizeof(float);
+                if (!outprod_act_threaded(ctx, v_act, act_seg, rows, ks, act_stride, n_act_threads,
+                                          &kp->div_n_act_threads, &kp->div_kseg, v_actf, L.act_f32_bytes)) {
+                    FARF(ERROR, "out-prod: activation DMA failed");
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;
                 }
             }
 
-            if (do_hmx) {
-                outprod_hmx_job_t * job = &job_slots[i % 2];
-                job->output      = v_out[i % 2];
-                job->activation  = v_act;
-                job->weight      = v_wtile[i % 2];
-                job->scales      = v_scales;
-                job->n_row_tiles = (rows + HMX_FP16_TILE_N_ROWS - 1) / HMX_FP16_TILE_N_ROWS;
-                job->n_col_tiles = cols / HMX_FP16_TILE_N_COLS;
-                job->n_dot_tiles = n_k_tiles;
-                if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(outprod_hmx_worker_fn, job))) {
-                    FARF(ERROR, "out-prod: HMX queue full");
+            // 2. prologue: windows 0 and 1
+            if (!outprod_push_window(wq, v_wraw[0], w_seg, 0, hex_smin(n, nc), ks, w_row_bytes) ||
+                (n_chunks > 1 && !outprod_push_window(wq, v_wraw[1], w_seg, nc, hex_smin(n - nc, nc), ks, w_row_bytes))) {
+                FARF(ERROR, "out-prod: weight DMA push failed");
+                status = HTP_STATUS_INTERNAL_ERR;
+                break;
+            }
+
+            // 3. pop W_i -> convert W_i -> push W_{i+2} -> HMX C_i -> wait C_{i-1}, store D_{i-1}
+            for (uint32_t i = 0; i < n_chunks; ++i) {
+                const uint32_t nc0  = i * nc;
+                const uint32_t cols = hex_smin(n - nc0, nc);
+
+                void * raw = (void *) (uintptr_t) dma_queue_pop(wq).dst;
+                if (!raw) {
+                    FARF(ERROR, "out-prod: weight DMA pop returned nothing");
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;
                 }
-                hmx_pending++;
 
-                if (i > 0) {
-                    hmx_queue_pop(ctx->hmx_queue);
-                    hmx_pending--;
-                    if (do_store) {
-                        const uint32_t nc_prev   = (i - 1) * nc;
-                        const uint32_t cols_prev = hex_smin(n - nc_prev, nc);
-                        outprod_out_threaded(ctx, dst_base + (size_t) mr * dst_stride + nc_prev, v_out[(i - 1) % 2], rows,
-                                             cols_prev, dst_stride, cols_prev, n_threads);
+                if (do_conv) {
+                    outprod_wconv_threaded(ctx, v_wtile[i % 2], (const __fp16 *) raw, ks, cols, n_threads);
+                }
+
+                if (i + 2 < n_chunks) {
+                    const uint32_t nc2 = (i + 2) * nc;
+                    if (!outprod_push_window(wq, raw, w_seg, nc2, hex_smin(n - nc2, nc), ks, w_row_bytes)) {
+                        FARF(ERROR, "out-prod: weight DMA push failed");
+                        status = HTP_STATUS_INTERNAL_ERR;
+                        break;
+                    }
+                }
+
+                if (do_hmx) {
+                    outprod_hmx_job_t * job = &job_slots[i % 2];
+                    job->output      = v_out[i % 2];
+                    job->activation  = v_act;
+                    job->weight      = v_wtile[i % 2];
+                    job->scales      = v_scales;
+                    job->n_row_tiles = (rows + HMX_FP16_TILE_N_ROWS - 1) / HMX_FP16_TILE_N_ROWS;
+                    job->n_col_tiles = cols / HMX_FP16_TILE_N_COLS;
+                    job->n_dot_tiles = n_k_tiles;
+                    if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(outprod_hmx_worker_fn, job))) {
+                        FARF(ERROR, "out-prod: HMX queue full");
+                        status = HTP_STATUS_INTERNAL_ERR;
+                        break;
+                    }
+                    hmx_pending++;
+
+                    // the f32 partial sums this chunk will add to: start pulling them into L2 now
+                    if (do_store && mode == OUTPROD_STORE_ACC) {
+                        hex_l2fetch(dst_blk + nc0, cols * sizeof(float), dst_stride * sizeof(float), rows);
+                    }
+
+                    if (i > 0) {
+                        hmx_queue_pop(ctx->hmx_queue);
+                        hmx_pending--;
+                        if (do_store) {
+                            const uint32_t nc_prev   = (i - 1) * nc;
+                            const uint32_t cols_prev = hex_smin(n - nc_prev, nc);
+                            outprod_out_threaded(ctx, dst_blk + nc_prev, v_out[(i - 1) % 2], rows, cols_prev, dst_stride,
+                                                 cols_prev, n_threads, mode);
+                        }
                     }
                 }
             }
-        }
 
-        // 4. epilogue: last chunk
-        if (status == HTP_STATUS_OK && do_hmx) {
-            hmx_queue_pop(ctx->hmx_queue);
-            hmx_pending--;
-            if (do_store) {
-                const uint32_t nc_last   = (n_chunks - 1) * nc;
-                const uint32_t cols_last = hex_smin(n - nc_last, nc);
-                outprod_out_threaded(ctx, dst_base + (size_t) mr * dst_stride + nc_last, v_out[(n_chunks - 1) % 2], rows,
-                                     cols_last, dst_stride, cols_last, n_threads);
+            // 4. epilogue: last chunk
+            if (status == HTP_STATUS_OK && do_hmx) {
+                hmx_queue_pop(ctx->hmx_queue);
+                hmx_pending--;
+                if (do_store) {
+                    const uint32_t nc_last   = (n_chunks - 1) * nc;
+                    const uint32_t cols_last = hex_smin(n - nc_last, nc);
+                    outprod_out_threaded(ctx, dst_blk + nc_last, v_out[(n_chunks - 1) % 2], rows, cols_last, dst_stride,
+                                         cols_last, n_threads, mode);
+                }
             }
         }
     }

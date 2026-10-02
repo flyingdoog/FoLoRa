@@ -10,8 +10,16 @@
 //   dst  dX   ne = [N, M]  F32 contiguous, row-major [M][in]
 //
 // HMX mapping: activation = dY rows (M x K, the forward's activation layout), weight = W as [K rows][N cols] ->
-// [k-pair][n][2] tiles (hmx_interleave_cols_to_tiles), output = dX rows (the forward's output layout). The whole K
-// reduction stays in the HMX accumulator (one fp16 rounding per output, then fp16 -> f32 on HVX).
+// [k-pair][n][2] tiles (hmx_interleave_cols_to_tiles), output = dX rows (the forward's output layout).
+//
+// K split: K may be cut into S segments of k_seg = K / S rows of W. Each segment is a full pass of the pipeline over
+// [M block] x [N chunks] with its own activation tiles (dY columns of the segment) and weight windows (W rows of the
+// segment); its HMX output (whole k_seg in the accumulator, one fp16 rounding) is stored to dX (s = 0) or added to dX
+// in f32 (s > 0). A split shrinks the per-column VTCM cost (wider N chunks, fewer M blocks, fewer weight re-reads) and
+// the address span of one weight window (the v79 DMA ran at half speed over a 40 MB window, see the time model).
+// With S > 1 every partial whose fp16 value is +-65504 or non-finite turns its dX element into +inf, so a saturated
+// partial can never hide inside a finite f32 sum (the client re-runs rows with non-finite or |x| >= 65504 outputs).
+// S = 1 keeps the single-rounding path unchanged.
 //
 // This header is shared by the host (supports_op / precompute) and the DSP (validation, VTCM layout), so the host can
 // never accept a plan the DSP rejects. It does not touch the MUL_MAT structures in matmul-ops.h.
@@ -28,18 +36,26 @@
 extern "C" {
 #endif
 
-#define HTP_OUTPROD_MAGIC        0x4f505231u  // "OPR1": layout version of htp_outprod_kernel_params
+#define HTP_OUTPROD_MAGIC        0x4f505232u  // "OPR2": layout version of htp_outprod_kernel_params (OPR1: no K split)
 #define HTP_OUTPROD_TILE         32           // HMX tile edge (fp16 elements)
 #define HTP_OUTPROD_TILE_BYTES   2048         // one 32 x 32 fp16 tile
 #define HTP_OUTPROD_NC_STEP      64           // hmx_interleave_cols_to_tiles converts 64 columns (two tiles) per step
 #define HTP_OUTPROD_ACT_ROWS     4            // activation staging: 2 DMA steps x 2 rows per thread (minimum)
-#define HTP_OUTPROD_MAX_K        65535        // weight window rows (= K) per 2D DMA descriptor (16-bit nrows)
+#define HTP_OUTPROD_MAX_K        65535        // weight window rows per 2D DMA descriptor (16-bit nrows)
+#define HTP_OUTPROD_MAX_SPLIT    8            // K segments
 #define HTP_OUTPROD_ALIGN        128          // HVX vector / DMA row alignment
 
-// Solver cost weights, as for the forward HMX matmul (matmul-ops.h HTP_MM_HMX_COST_*): weight re-read per M block,
-// per-chunk overhead per N block
-#define HTP_OUTPROD_COST_W       3
-#define HTP_OUTPROD_COST_A       2
+// Plan time model (ns), used to rank (K split, N chunk, M block) candidates. Constants from the op1 probes on the
+// OnePlus 13T (v79, 2026-10-02, results/phone/op1-probe.jsonl; provisional for v81):
+//   weight-window DMA, by row width: 128 B 10.4-14 GB/s, 256 B 17-20 GB/s, 512 B 37-46 GB/s, and half speed when one
+//   window spans more than ~24 MB of W (qkv: 8192 rows x 5120 B = 40 MB at 5.4 GB/s with 128 B rows)
+//   HMX about 14 TFLOPS; f32 read-modify-write of dX per extra K segment (8 bytes per element) at ~12 GB/s (not measured)
+//   t = max(t_weight_dma, t_hmx) + t_rmw + per pass (M block x K segment) prologue + per N chunk barriers
+#define HTP_OUTPROD_EST_SPAN        (24u << 20)
+#define HTP_OUTPROD_EST_FLOP_PER_NS 14000u
+#define HTP_OUTPROD_EST_RMW_MBPS    12000u
+#define HTP_OUTPROD_EST_PASS_NS     20000u
+#define HTP_OUTPROD_EST_CHUNK_NS    3000u
 
 enum htp_outprod_kernel_type {
     HTP_OUTPROD_KERNEL_UNSUPPORTED = 0,
@@ -51,7 +67,7 @@ enum htp_outprod_kernel_type {
 // Any probe mode leaves dst unwritten.
 enum htp_outprod_probe {
     HTP_OUTPROD_PROBE_OFF   = 0,  // full op
-    HTP_OUTPROD_PROBE_WDMA  = 1,  // weight window DMA only, with the op's schedule (every M block x N chunk)
+    HTP_OUTPROD_PROBE_WDMA  = 1,  // weight window DMA only, with the op's schedule (every M block x K segment x N chunk)
     HTP_OUTPROD_PROBE_WCONV = 2,  // weight DMA + weight tile conversion
     HTP_OUTPROD_PROBE_NOOUT = 3,  // activation conversion + weight DMA + conversion + HMX, no output store
     HTP_OUTPROD_PROBE_COUNT
@@ -67,7 +83,7 @@ enum htp_outprod_reject {
     HTP_OUTPROD_REJ_W_STRIDE,   // W rows not contiguous (nb1 != N * 2)
     HTP_OUTPROD_REJ_ACT_STRIDE, // dY row stride < K or not a multiple of 32 floats
     HTP_OUTPROD_REJ_DST_STRIDE, // dX row stride < N or not a multiple of 32 floats
-    HTP_OUTPROD_REJ_VTCM,       // no plan fits the VTCM budget
+    HTP_OUTPROD_REJ_VTCM,       // no plan fits the VTCM budget (or the forced chunk / split is not possible)
     HTP_OUTPROD_REJ_PLAN,       // kernel params inconsistent (DSP side)
 };
 
@@ -81,6 +97,8 @@ struct htp_outprod_kernel_params {
     int32_t  k;              // contraction = W ne[1] = out = src1 ne[1]
     int32_t  n;              // dst columns = W ne[0] = in
     int32_t  m;              // dst rows = tokens = src1 ne[0]
+    int32_t  k_split;        // K segments S (1 = no split)
+    int32_t  k_seg;          // rows of W per segment = K / S, multiple of 32
     int32_t  m_chunk;        // rows per M block, multiple of 32
     int32_t  n_chunk;        // columns per N chunk, multiple of 64
     int32_t  n_threads;      // HVX threads (weight conversion, output store)
@@ -91,7 +109,7 @@ struct htp_outprod_kernel_params {
     int32_t  vtcm_size;      // VTCM bytes used by the plan
     int32_t  vtcm_budget;    // VTCM size the plan was solved for
     struct fastdiv_values div_n_act_threads;
-    struct fastdiv_values div_k;
+    struct fastdiv_values div_kseg;  // fastdiv of k_seg (activation staging rows)
 };
 
 #if defined(__cplusplus)
@@ -149,11 +167,17 @@ static inline int htp_outprod_check_shape(int wtype, uint32_t k, uint32_t n, uin
     return HTP_OUTPROD_OK;
 }
 
-// VTCM layout (byte offsets from the VTCM base). Always pipelined (double-buffered weight, tile and output buffers).
-//   Group A (persistent): HMX column scales, fp16 activation tiles [mc/32][K/32]
-//   Group B (per N chunk): raw weight window [K][nc] fp16 x2, weight tiles [nc/32][K/32] x2, fp16 output tiles x2
-//   Group C (activation f32 DMA staging) overlaps group B: it is used only at the start of an M block, before any
-//   weight window of that block is pushed and after the previous block's last output store.
+// A K split is valid if S divides K into segments that are multiples of 32
+static inline bool htp_outprod_split_valid(uint32_t k, uint32_t s) {
+    return s >= 1 && s <= HTP_OUTPROD_MAX_SPLIT && k % s == 0 && (k / s) % HTP_OUTPROD_TILE == 0;
+}
+
+// VTCM layout (byte offsets from the VTCM base) for one K segment of k rows. Always pipelined (double-buffered weight,
+// tile and output buffers).
+//   Group A (persistent): HMX column scales, fp16 activation tiles [mc/32][k/32]
+//   Group B (per N chunk): raw weight window [k][nc] fp16 x2, weight tiles [nc/32][k/32] x2, fp16 output tiles x2
+//   Group C (activation f32 DMA staging) overlaps group B: it is used only at the start of a pass (M block x K
+//   segment), before any weight window of that pass is pushed and after the previous pass's last output store.
 struct htp_outprod_vtcm_layout {
     size_t off_scales;
     size_t off_act;
@@ -210,13 +234,38 @@ static inline bool htp_outprod_layout_build(struct htp_outprod_vtcm_layout * L, 
     return true;
 }
 
-// Plan search: largest M block for each N chunk (multiple of 64, descending), lowest cost
-//   cost = mblocks * N * COST_W + nblocks * M * COST_A
-// (the forward solver's model: the weight is re-read and re-converted for every M block), ties to the larger mc * nc.
-// nc_force > 0 restricts the search to that N chunk (microbenchmarks). Returns false if nothing fits.
+// Weight-window DMA bandwidth estimate (MB/s = bytes/us) by row width and window address span (see the time model)
+static inline uint64_t htp_outprod_est_dma_mbps(uint32_t row_bytes, uint64_t span_bytes) {
+    uint64_t bw = row_bytes >= 512 ? 40000 : row_bytes >= 384 ? 28000 : row_bytes >= 256 ? 19000 : 11000;
+    if (span_bytes > HTP_OUTPROD_EST_SPAN) {
+        bw /= 2;
+    }
+    return bw;
+}
+
+// Estimated time (ns) of one plan, the model described at the top of this file
+static inline uint64_t htp_outprod_est_ns(uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc, uint32_t nc,
+                                          uint32_t w_row_bytes) {
+    const uint64_t ks      = k / s;
+    const uint64_t mblk    = (m + mc - 1) / mc;
+    const uint64_t nchunks = (n + nc - 1) / nc;
+    const uint64_t bw      = htp_outprod_est_dma_mbps(nc * 2, ks * w_row_bytes);
+    const uint64_t t_dma   = mblk * (uint64_t) k * n * 2 * 1000 / bw;
+    const uint64_t t_hmx   = 2ull * m * n * k / HTP_OUTPROD_EST_FLOP_PER_NS;
+    const uint64_t t_rmw   = (uint64_t) (s - 1) * m * n * 8 * 1000 / HTP_OUTPROD_EST_RMW_MBPS;
+    const uint64_t passes  = mblk * s;
+    const uint64_t t_pass  = passes * (ks * nc * 2 * 1000 / bw + HTP_OUTPROD_EST_PASS_NS);
+    const uint64_t t_chunk = passes * nchunks * HTP_OUTPROD_EST_CHUNK_NS;
+    return (t_dma > t_hmx ? t_dma : t_hmx) + t_rmw + t_pass + t_chunk;
+}
+
+// Plan search over the K split S (1, 2, 4, 8: segments that are multiples of 32), the N chunk (multiple of 64,
+// descending) and, for each, the largest M block (multiple of 32) that fits; lowest estimated time wins, ties to the
+// smaller S, then the larger mc * nc. nc_force > 0 / ks_force > 0 restrict the search (microbenchmarks).
+// Returns false if nothing fits.
 static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t m, uint32_t n_threads,
-                                     size_t vtcm_budget, uint32_t nc_force,
-                                     uint32_t * mc_out, uint32_t * nc_out, uint32_t * act_threads_out,
+                                     size_t vtcm_budget, uint32_t nc_force, uint32_t ks_force,
+                                     uint32_t * s_out, uint32_t * mc_out, uint32_t * nc_out, uint32_t * act_threads_out,
                                      size_t * vtcm_out) {
     if (!htp_outprod_wtype_supported(wtype) || k == 0 || n == 0 || m == 0 || n_threads == 0) {
         return false;
@@ -227,52 +276,65 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
     if (nc_force && (nc_force % HTP_OUTPROD_NC_STEP != 0 || nc_force > n)) {
         return false;
     }
+    if (ks_force && !htp_outprod_split_valid(k, ks_force)) {
+        return false;
+    }
 
-    const uint32_t m_pad = (uint32_t) hex_align_up(m, HTP_OUTPROD_TILE);
+    const uint32_t m_pad       = (uint32_t) hex_align_up(m, HTP_OUTPROD_TILE);
+    const uint32_t w_row_bytes = n * 2;
 
     for (uint32_t act_threads = n_threads; act_threads >= 1; act_threads /= 2) {
-        size_t   best_cost = SIZE_MAX, best_mn = 0, best_vtcm = 0;
-        uint32_t best_mc = 0, best_nc = 0;
+        uint64_t best_t = UINT64_MAX;
+        size_t   best_mn = 0, best_vtcm = 0;
+        uint32_t best_s = 0, best_mc = 0, best_nc = 0;
 
-        for (uint32_t nc = n; nc >= HTP_OUTPROD_NC_STEP; nc -= HTP_OUTPROD_NC_STEP) {
-            if (nc_force && nc != nc_force) {
+        for (uint32_t s = 1; s <= HTP_OUTPROD_MAX_SPLIT; s *= 2) {
+            if (!htp_outprod_split_valid(k, s) || (ks_force && s != ks_force)) {
                 continue;
             }
+            const uint32_t ks = k / s;
 
-            struct htp_outprod_vtcm_layout L;
-            // smallest M block first: if it does not fit, no larger one does
-            if (!htp_outprod_layout_build(&L, wtype, k, HTP_OUTPROD_TILE, nc, act_threads) || L.total_bytes > vtcm_budget) {
-                continue;
-            }
-
-            // largest fitting mc (multiple of 32, <= m_pad): the layout size grows with mc
-            uint32_t lo = 1, hi = m_pad / HTP_OUTPROD_TILE;  // in tiles; lo fits
-            while (lo < hi) {
-                const uint32_t mid = lo + (hi - lo + 1) / 2;
-                if (htp_outprod_layout_build(&L, wtype, k, mid * HTP_OUTPROD_TILE, nc, act_threads) &&
-                    L.total_bytes <= vtcm_budget) {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
+            for (uint32_t nc = n; nc >= HTP_OUTPROD_NC_STEP; nc -= HTP_OUTPROD_NC_STEP) {
+                if (nc_force && nc != nc_force) {
+                    continue;
                 }
-            }
-            const uint32_t mc = lo * HTP_OUTPROD_TILE;
-            htp_outprod_layout_build(&L, wtype, k, mc, nc, act_threads);
 
-            const size_t mblocks = (m + mc - 1) / mc;
-            const size_t nblocks = (n + nc - 1) / nc;
-            const size_t cost    = mblocks * n * HTP_OUTPROD_COST_W + nblocks * m * HTP_OUTPROD_COST_A;
-            const size_t mn      = (size_t) mc * nc;
-            if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
-                best_cost = cost;
-                best_mn   = mn;
-                best_mc   = mc;
-                best_nc   = nc;
-                best_vtcm = L.total_bytes;
+                struct htp_outprod_vtcm_layout L;
+                // smallest M block first: if it does not fit, no larger one does
+                if (!htp_outprod_layout_build(&L, wtype, ks, HTP_OUTPROD_TILE, nc, act_threads) ||
+                    L.total_bytes > vtcm_budget) {
+                    continue;
+                }
+
+                // largest fitting mc (multiple of 32, <= m_pad): the layout size grows with mc
+                uint32_t lo = 1, hi = m_pad / HTP_OUTPROD_TILE;  // in tiles; lo fits
+                while (lo < hi) {
+                    const uint32_t mid = lo + (hi - lo + 1) / 2;
+                    if (htp_outprod_layout_build(&L, wtype, ks, mid * HTP_OUTPROD_TILE, nc, act_threads) &&
+                        L.total_bytes <= vtcm_budget) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                const uint32_t mc = lo * HTP_OUTPROD_TILE;
+                htp_outprod_layout_build(&L, wtype, ks, mc, nc, act_threads);
+
+                const uint64_t t  = htp_outprod_est_ns(k, n, m, s, mc, nc, w_row_bytes);
+                const size_t   mn = (size_t) mc * nc;
+                if (t < best_t || (t == best_t && s == best_s && mn > best_mn)) {
+                    best_t    = t;
+                    best_mn   = mn;
+                    best_s    = s;
+                    best_mc   = mc;
+                    best_nc   = nc;
+                    best_vtcm = L.total_bytes;
+                }
             }
         }
 
         if (best_mc > 0) {
+            *s_out           = best_s;
             *mc_out          = best_mc;
             *nc_out          = best_nc;
             *act_threads_out = act_threads;
@@ -286,10 +348,12 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
     return false;
 }
 
-// Full plan for a shape: checks, solve, kernel params. Used by the host precompute (and by the simulator harness).
+// Full plan for a shape: checks, solve, kernel params. Used by the host precompute (and the simulator harness and the
+// benchmark). nc_force / ks_force: 0 = solver's choice.
 static inline int htp_outprod_make_params(struct htp_outprod_kernel_params * p, int wtype, uint32_t k, uint32_t n,
                                           uint32_t m, uint32_t w_row_bytes, uint32_t act_stride, uint32_t dst_stride,
-                                          uint32_t n_threads, size_t vtcm_budget, int probe, uint32_t nc_force) {
+                                          uint32_t n_threads, size_t vtcm_budget, int probe, uint32_t nc_force,
+                                          uint32_t ks_force) {
     memset(p, 0, sizeof(*p));
     p->magic       = HTP_OUTPROD_MAGIC;
     p->kernel_type = HTP_OUTPROD_KERNEL_UNSUPPORTED;
@@ -299,9 +363,9 @@ static inline int htp_outprod_make_params(struct htp_outprod_kernel_params * p, 
         return r;
     }
 
-    uint32_t mc = 0, nc = 0, act_threads = 0;
+    uint32_t s = 0, mc = 0, nc = 0, act_threads = 0;
     size_t   vtcm = 0;
-    if (!htp_outprod_solve(wtype, k, n, m, n_threads, vtcm_budget, nc_force, &mc, &nc, &act_threads, &vtcm)) {
+    if (!htp_outprod_solve(wtype, k, n, m, n_threads, vtcm_budget, nc_force, ks_force, &s, &mc, &nc, &act_threads, &vtcm)) {
         return HTP_OUTPROD_REJ_VTCM;
     }
 
@@ -311,6 +375,8 @@ static inline int htp_outprod_make_params(struct htp_outprod_kernel_params * p, 
     p->k                 = (int32_t) k;
     p->n                 = (int32_t) n;
     p->m                 = (int32_t) m;
+    p->k_split           = (int32_t) s;
+    p->k_seg             = (int32_t) (k / s);
     p->m_chunk           = (int32_t) mc;
     p->n_chunk           = (int32_t) nc;
     p->n_threads         = (int32_t) n_threads;
@@ -321,7 +387,7 @@ static inline int htp_outprod_make_params(struct htp_outprod_kernel_params * p, 
     p->vtcm_size         = (int32_t) vtcm;
     p->vtcm_budget       = (int32_t) vtcm_budget;
     p->div_n_act_threads = init_fastdiv_values(act_threads);
-    p->div_k             = init_fastdiv_values(k);
+    p->div_kseg          = init_fastdiv_values(k / s);
     return HTP_OUTPROD_OK;
 }
 
