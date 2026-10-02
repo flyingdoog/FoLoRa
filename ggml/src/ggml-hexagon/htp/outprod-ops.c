@@ -13,6 +13,10 @@
 //        hmx_interleave_cols_to_tiles -> weight tiles [nc/32][ks/32] of [k-pair][n][2] (threads over 32-row tiles)
 //        HMX job (whole segment in the accumulator), overlapped with the store of the previous chunk: fp16 -> f32
 //        (no split), or with saturation flags, stored (s = 0) or added in f32 to dX (s > 0)
+// Q8_0 weights (nputrain N4, formulation (b), see outprod-ops.h): step 1 also transposes the dY tiles in place (HMX
+// weight operand); the window is ct = nc/32 tile columns of 1088-byte tiles (one 2D descriptor each); the conversion
+// is the forward's per-tile dequant (W^T tiles, HMX activation operand); the HMX job writes output tiles in
+// [t-tile][in-tile] order, and each is transposed in place before the same store.
 //
 // The static helpers marked "copy of" duplicate matmul-ops.c / hmx-mm-kernels-tiled.h statics (renamed outprod_*,
 // src2 paths removed, DMA push results checked) so that the MUL_MAT objects stay byte-identical. They are to be moved
@@ -112,6 +116,59 @@ static void outprod_hmx_worker_fn(void * data) {
     outprod_hmx_job_t * job = (outprod_hmx_job_t *) data;
     outprod_core_dot_chunk_fp16(job->output, job->activation, job->weight, job->scales, job->n_row_tiles,
                                 job->n_col_tiles, job->n_dot_tiles);
+}
+
+// Q8_0 (formulation (b)): as outprod_core_dot_chunk_fp16, but output tile (r, c) (r = in-tile of the W^T activation,
+// c = t-tile of the dY weight operand) is written at slot c * n_row_tiles + r, i.e. [t-tile][in-tile], the tile order the
+// output store reads once each tile is transposed in place.
+static void outprod_core_dot_chunk_fp16_tr(__fp16 * restrict output, const __fp16 * restrict activation,
+                                           const __fp16 * restrict weight, const __fp16 * restrict scales,
+                                           uint32_t n_row_tiles, uint32_t n_col_tiles, uint32_t n_dot_tiles) {
+    __builtin_assume(n_row_tiles > 0);
+    __builtin_assume(n_col_tiles > 0);
+    __builtin_assume(n_dot_tiles > 0);
+
+    asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) scales));
+
+    const size_t dot_stride = n_dot_tiles * HMX_FP16_TILE_N_ELMS;
+
+    for (uint32_t r = 0; r < n_row_tiles; ++r) {
+        const __fp16 * row_base = activation + r * dot_stride;
+        const __fp16 * col_base = weight;
+
+        for (size_t c = 0; c < n_col_tiles; ++c) {
+            const __fp16 * row_tiles = row_base;
+            const __fp16 * col_tiles = col_base;
+            __fp16 *       out_tile  = output + (c * n_row_tiles + r) * HMX_FP16_TILE_N_ELMS;
+
+            asm volatile(HMX_CLRACC_F16());
+
+            uint32_t left = n_dot_tiles;
+            while (left > 0) {
+                uint32_t       n  = left < 32 ? left : 32;
+                const uint32_t ra = outprod_tiles_to_window_end(row_tiles);
+                const uint32_t rw = outprod_tiles_to_window_end(col_tiles);
+                n = n < ra ? n : ra;
+                n = n < rw ? n : rw;
+                n = n > 0 ? n : 1;
+                const uint32_t range = 2048u * n - 1;
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") : : "r"(range), "r"(row_tiles), "r"(col_tiles));
+                row_tiles += n * HMX_FP16_TILE_N_ELMS;
+                col_tiles += n * HMX_FP16_TILE_N_ELMS;
+                left -= n;
+            }
+
+            asm volatile(HMX_STORE_AFTER_F16("%0", "%1") : : "r"(out_tile), "r"(0) : "memory");
+
+            col_base += dot_stride;
+        }
+    }
+}
+
+static void outprod_hmx_worker_tr_fn(void * data) {
+    outprod_hmx_job_t * job = (outprod_hmx_job_t *) data;
+    outprod_core_dot_chunk_fp16_tr(job->output, job->activation, job->weight, job->scales, job->n_row_tiles,
+                                   job->n_col_tiles, job->n_dot_tiles);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -785,6 +842,327 @@ static inline bool outprod_push_window(dma_queue * q, void * vtcm_dst, dma_addr_
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Q8_0 weight path (nputrain N4, formulation (b); see outprod-ops.h). Per N chunk: the raw tiles of in-tile columns
+// [nt0, nt0 + ct) and out-tiles [kt0, kt0 + kt) land in slots c * kt + k (1152 B each, one 2D descriptor per column);
+// each slot is dequantized exactly as the forward does into fp16 tile c * kt + k, which is the HMX activation tile of
+// W^T (rows = in, dot = out) with dot stride kt tiles. The dY tiles (activation path) and the HMX output tiles are
+// transposed in place.
+
+// Copy of the per-tile body of dequantize_tiled_weight_to_fp16_task_q8_0 (hmx-mm-kernels-tiled.h:434-507), token for
+// token (checked by tools/nputrain/outprod/sim/q8/check_op_copies.py): the backward's fp16 W is the forward's.
+static inline void outprod_q8_dequant_tile(__fp16 * restrict dst_ptr, const uint8_t * restrict tile_src) {
+    HVX_Vector v_sc = hvx_vmem(tile_src + 1024);
+    HVX_Vector v_scale_duplicated = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc, v_sc, -2));
+
+    // Load groups 0-3 in parallel
+    HVX_Vector vq0 = hvx_vmem(tile_src + 0 * 128);
+    HVX_Vector vq1 = hvx_vmem(tile_src + 1 * 128);
+    HVX_Vector vq2 = hvx_vmem(tile_src + 2 * 128);
+    HVX_Vector vq3 = hvx_vmem(tile_src + 3 * 128);
+
+    HVX_VectorPair vp_int16_0 = Q6_Wh_vunpack_Vb(vq0);
+    HVX_VectorPair vp_int16_1 = Q6_Wh_vunpack_Vb(vq1);
+    HVX_VectorPair vp_int16_2 = Q6_Wh_vunpack_Vb(vq2);
+    HVX_VectorPair vp_int16_3 = Q6_Wh_vunpack_Vb(vq3);
+
+    // Load groups 4-7 in parallel
+    HVX_Vector vq4 = hvx_vmem(tile_src + 4 * 128);
+    HVX_Vector vq5 = hvx_vmem(tile_src + 5 * 128);
+    HVX_Vector vq6 = hvx_vmem(tile_src + 6 * 128);
+    HVX_Vector vq7 = hvx_vmem(tile_src + 7 * 128);
+
+    HVX_VectorPair vp_int16_4 = Q6_Wh_vunpack_Vb(vq4);
+    HVX_VectorPair vp_int16_5 = Q6_Wh_vunpack_Vb(vq5);
+    HVX_VectorPair vp_int16_6 = Q6_Wh_vunpack_Vb(vq6);
+    HVX_VectorPair vp_int16_7 = Q6_Wh_vunpack_Vb(vq7);
+
+    // Convert and scale multiply for groups 0-3
+    HVX_Vector v_grp0_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_0)), v_scale_duplicated));
+    HVX_Vector v_grp0_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_0)), v_scale_duplicated));
+    HVX_Vector v_grp1_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_1)), v_scale_duplicated));
+    HVX_Vector v_grp1_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_1)), v_scale_duplicated));
+    HVX_Vector v_grp2_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_2)), v_scale_duplicated));
+    HVX_Vector v_grp2_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_2)), v_scale_duplicated));
+    HVX_Vector v_grp3_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_3)), v_scale_duplicated));
+    HVX_Vector v_grp3_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_3)), v_scale_duplicated));
+
+    // Store groups 0-3
+    hvx_vmem(dst_ptr +  0 * 64) = v_grp0_0;
+    hvx_vmem(dst_ptr +  1 * 64) = v_grp0_1;
+    hvx_vmem(dst_ptr +  2 * 64) = v_grp1_0;
+    hvx_vmem(dst_ptr +  3 * 64) = v_grp1_1;
+    hvx_vmem(dst_ptr +  4 * 64) = v_grp2_0;
+    hvx_vmem(dst_ptr +  5 * 64) = v_grp2_1;
+    hvx_vmem(dst_ptr +  6 * 64) = v_grp3_0;
+    hvx_vmem(dst_ptr +  7 * 64) = v_grp3_1;
+
+    // Convert and scale multiply for groups 4-7
+    HVX_Vector v_grp4_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_4)), v_scale_duplicated));
+    HVX_Vector v_grp4_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_4)), v_scale_duplicated));
+    HVX_Vector v_grp5_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_5)), v_scale_duplicated));
+    HVX_Vector v_grp5_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_5)), v_scale_duplicated));
+    HVX_Vector v_grp6_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_6)), v_scale_duplicated));
+    HVX_Vector v_grp6_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_6)), v_scale_duplicated));
+    HVX_Vector v_grp7_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_7)), v_scale_duplicated));
+    HVX_Vector v_grp7_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_7)), v_scale_duplicated));
+
+    // Store groups 4-7
+    hvx_vmem(dst_ptr +  8 * 64) = v_grp4_0;
+    hvx_vmem(dst_ptr +  9 * 64) = v_grp4_1;
+    hvx_vmem(dst_ptr + 10 * 64) = v_grp5_0;
+    hvx_vmem(dst_ptr + 11 * 64) = v_grp5_1;
+    hvx_vmem(dst_ptr + 12 * 64) = v_grp6_0;
+    hvx_vmem(dst_ptr + 13 * 64) = v_grp6_1;
+    hvx_vmem(dst_ptr + 14 * 64) = v_grp7_0;
+    hvx_vmem(dst_ptr + 15 * 64) = v_grp7_1;
+}
+
+// fp16 tile transpose [r-pair][c][2] -> [c-pair][r][2]: element (r, c) at halfword (r>>1)*64 + 2c + (r&1) moves to
+// (c>>1)*64 + 2r + (c&1). 40 permute-class ops (vshuff/vdeal) and 16 vshuffe/vshuffo. Generated and simulated at element
+// level by tools/nputrain/outprod/sim/q8/gen_networks.py (q8n_tile_transpose_f16 in q8-networks.h; this copy is checked
+// token for token by check_op_copies.py) and verified bit for bit on hexagon-sim, also in place (d == s: all 16 vectors
+// are loaded before the first store).
+static inline void outprod_tile_transpose_f16(HVX_Vector * d, const HVX_Vector * s) {
+    HVX_Vector v0 = s[0];
+    HVX_Vector v1 = s[1];
+    HVX_Vector v2 = s[2];
+    HVX_Vector v3 = s[3];
+    HVX_Vector v4 = s[4];
+    HVX_Vector v5 = s[5];
+    HVX_Vector v6 = s[6];
+    HVX_Vector v7 = s[7];
+    HVX_Vector v8 = s[8];
+    HVX_Vector v9 = s[9];
+    HVX_Vector v10 = s[10];
+    HVX_Vector v11 = s[11];
+    HVX_Vector v12 = s[12];
+    HVX_Vector v13 = s[13];
+    HVX_Vector v14 = s[14];
+    HVX_Vector v15 = s[15];
+    HVX_VectorPair p_t1 = Q6_W_vshuff_VVR(v1, v0, -32);
+    HVX_Vector t1 = Q6_V_lo_W(p_t1), t2 = Q6_V_hi_W(p_t1);
+    HVX_VectorPair p_t3 = Q6_W_vshuff_VVR(v3, v2, -32);
+    HVX_Vector t3 = Q6_V_lo_W(p_t3), t4 = Q6_V_hi_W(p_t3);
+    HVX_VectorPair p_t5 = Q6_W_vshuff_VVR(v5, v4, -32);
+    HVX_Vector t5 = Q6_V_lo_W(p_t5), t6 = Q6_V_hi_W(p_t5);
+    HVX_VectorPair p_t7 = Q6_W_vshuff_VVR(v7, v6, -32);
+    HVX_Vector t7 = Q6_V_lo_W(p_t7), t8 = Q6_V_hi_W(p_t7);
+    HVX_VectorPair p_t9 = Q6_W_vshuff_VVR(v9, v8, -32);
+    HVX_Vector t9 = Q6_V_lo_W(p_t9), t10 = Q6_V_hi_W(p_t9);
+    HVX_VectorPair p_t11 = Q6_W_vshuff_VVR(v11, v10, -32);
+    HVX_Vector t11 = Q6_V_lo_W(p_t11), t12 = Q6_V_hi_W(p_t11);
+    HVX_VectorPair p_t13 = Q6_W_vshuff_VVR(v13, v12, -32);
+    HVX_Vector t13 = Q6_V_lo_W(p_t13), t14 = Q6_V_hi_W(p_t13);
+    HVX_VectorPair p_t15 = Q6_W_vshuff_VVR(v15, v14, -32);
+    HVX_Vector t15 = Q6_V_lo_W(p_t15), t16 = Q6_V_hi_W(p_t15);
+    HVX_Vector t17 = Q6_Vh_vshuffe_VhVh(t2, t1), t18 = Q6_Vh_vshuffo_VhVh(t2, t1);
+    HVX_Vector t19 = Q6_Vh_vshuffe_VhVh(t4, t3), t20 = Q6_Vh_vshuffo_VhVh(t4, t3);
+    HVX_Vector t21 = Q6_Vh_vshuffe_VhVh(t6, t5), t22 = Q6_Vh_vshuffo_VhVh(t6, t5);
+    HVX_Vector t23 = Q6_Vh_vshuffe_VhVh(t8, t7), t24 = Q6_Vh_vshuffo_VhVh(t8, t7);
+    HVX_Vector t25 = Q6_Vh_vshuffe_VhVh(t10, t9), t26 = Q6_Vh_vshuffo_VhVh(t10, t9);
+    HVX_Vector t27 = Q6_Vh_vshuffe_VhVh(t12, t11), t28 = Q6_Vh_vshuffo_VhVh(t12, t11);
+    HVX_Vector t29 = Q6_Vh_vshuffe_VhVh(t14, t13), t30 = Q6_Vh_vshuffo_VhVh(t14, t13);
+    HVX_Vector t31 = Q6_Vh_vshuffe_VhVh(t16, t15), t32 = Q6_Vh_vshuffo_VhVh(t16, t15);
+    HVX_VectorPair p_t33 = Q6_W_vshuff_VVR(t18, t17, -16);
+    HVX_Vector t33 = Q6_V_lo_W(p_t33), t34 = Q6_V_hi_W(p_t33);
+    HVX_VectorPair p_t35 = Q6_W_vshuff_VVR(t20, t19, -16);
+    HVX_Vector t35 = Q6_V_lo_W(p_t35), t36 = Q6_V_hi_W(p_t35);
+    HVX_VectorPair p_t37 = Q6_W_vshuff_VVR(t22, t21, -16);
+    HVX_Vector t37 = Q6_V_lo_W(p_t37), t38 = Q6_V_hi_W(p_t37);
+    HVX_VectorPair p_t39 = Q6_W_vshuff_VVR(t24, t23, -16);
+    HVX_Vector t39 = Q6_V_lo_W(p_t39), t40 = Q6_V_hi_W(p_t39);
+    HVX_VectorPair p_t41 = Q6_W_vshuff_VVR(t26, t25, -16);
+    HVX_Vector t41 = Q6_V_lo_W(p_t41), t42 = Q6_V_hi_W(p_t41);
+    HVX_VectorPair p_t43 = Q6_W_vshuff_VVR(t28, t27, -16);
+    HVX_Vector t43 = Q6_V_lo_W(p_t43), t44 = Q6_V_hi_W(p_t43);
+    HVX_VectorPair p_t45 = Q6_W_vshuff_VVR(t30, t29, -16);
+    HVX_Vector t45 = Q6_V_lo_W(p_t45), t46 = Q6_V_hi_W(p_t45);
+    HVX_VectorPair p_t47 = Q6_W_vshuff_VVR(t32, t31, -16);
+    HVX_Vector t47 = Q6_V_lo_W(p_t47), t48 = Q6_V_hi_W(p_t47);
+    HVX_VectorPair p_t49 = Q6_W_vdeal_VVR(t35, t33, -8);
+    HVX_Vector t49 = Q6_V_lo_W(p_t49), t50 = Q6_V_hi_W(p_t49);
+    HVX_VectorPair p_t51 = Q6_W_vdeal_VVR(t36, t34, -8);
+    HVX_Vector t51 = Q6_V_lo_W(p_t51), t52 = Q6_V_hi_W(p_t51);
+    HVX_VectorPair p_t53 = Q6_W_vdeal_VVR(t39, t37, -8);
+    HVX_Vector t53 = Q6_V_lo_W(p_t53), t54 = Q6_V_hi_W(p_t53);
+    HVX_VectorPair p_t55 = Q6_W_vdeal_VVR(t40, t38, -8);
+    HVX_Vector t55 = Q6_V_lo_W(p_t55), t56 = Q6_V_hi_W(p_t55);
+    HVX_VectorPair p_t57 = Q6_W_vdeal_VVR(t43, t41, -8);
+    HVX_Vector t57 = Q6_V_lo_W(p_t57), t58 = Q6_V_hi_W(p_t57);
+    HVX_VectorPair p_t59 = Q6_W_vdeal_VVR(t44, t42, -8);
+    HVX_Vector t59 = Q6_V_lo_W(p_t59), t60 = Q6_V_hi_W(p_t59);
+    HVX_VectorPair p_t61 = Q6_W_vdeal_VVR(t47, t45, -8);
+    HVX_Vector t61 = Q6_V_lo_W(p_t61), t62 = Q6_V_hi_W(p_t61);
+    HVX_VectorPair p_t63 = Q6_W_vdeal_VVR(t48, t46, -8);
+    HVX_Vector t63 = Q6_V_lo_W(p_t63), t64 = Q6_V_hi_W(p_t63);
+    HVX_VectorPair p_t65 = Q6_W_vdeal_VVR(t53, t49, -2);
+    HVX_Vector t65 = Q6_V_lo_W(p_t65), t66 = Q6_V_hi_W(p_t65);
+    HVX_VectorPair p_t67 = Q6_W_vdeal_VVR(t55, t51, -2);
+    HVX_Vector t67 = Q6_V_lo_W(p_t67), t68 = Q6_V_hi_W(p_t67);
+    HVX_VectorPair p_t69 = Q6_W_vdeal_VVR(t54, t50, -2);
+    HVX_Vector t69 = Q6_V_lo_W(p_t69), t70 = Q6_V_hi_W(p_t69);
+    HVX_VectorPair p_t71 = Q6_W_vdeal_VVR(t56, t52, -2);
+    HVX_Vector t71 = Q6_V_lo_W(p_t71), t72 = Q6_V_hi_W(p_t71);
+    HVX_VectorPair p_t73 = Q6_W_vdeal_VVR(t61, t57, -2);
+    HVX_Vector t73 = Q6_V_lo_W(p_t73), t74 = Q6_V_hi_W(p_t73);
+    HVX_VectorPair p_t75 = Q6_W_vdeal_VVR(t63, t59, -2);
+    HVX_Vector t75 = Q6_V_lo_W(p_t75), t76 = Q6_V_hi_W(p_t75);
+    HVX_VectorPair p_t77 = Q6_W_vdeal_VVR(t62, t58, -2);
+    HVX_Vector t77 = Q6_V_lo_W(p_t77), t78 = Q6_V_hi_W(p_t77);
+    HVX_VectorPair p_t79 = Q6_W_vdeal_VVR(t64, t60, -2);
+    HVX_Vector t79 = Q6_V_lo_W(p_t79), t80 = Q6_V_hi_W(p_t79);
+    HVX_VectorPair p_t81 = Q6_W_vdeal_VVR(t73, t65, -8);
+    HVX_Vector t81 = Q6_V_lo_W(p_t81), t82 = Q6_V_hi_W(p_t81);
+    HVX_VectorPair p_t83 = Q6_W_vdeal_VVR(t75, t67, -8);
+    HVX_Vector t83 = Q6_V_lo_W(p_t83), t84 = Q6_V_hi_W(p_t83);
+    HVX_VectorPair p_t85 = Q6_W_vdeal_VVR(t77, t69, -8);
+    HVX_Vector t85 = Q6_V_lo_W(p_t85), t86 = Q6_V_hi_W(p_t85);
+    HVX_VectorPair p_t87 = Q6_W_vdeal_VVR(t79, t71, -8);
+    HVX_Vector t87 = Q6_V_lo_W(p_t87), t88 = Q6_V_hi_W(p_t87);
+    HVX_VectorPair p_t89 = Q6_W_vdeal_VVR(t74, t66, -8);
+    HVX_Vector t89 = Q6_V_lo_W(p_t89), t90 = Q6_V_hi_W(p_t89);
+    HVX_VectorPair p_t91 = Q6_W_vdeal_VVR(t76, t68, -8);
+    HVX_Vector t91 = Q6_V_lo_W(p_t91), t92 = Q6_V_hi_W(p_t91);
+    HVX_VectorPair p_t93 = Q6_W_vdeal_VVR(t78, t70, -8);
+    HVX_Vector t93 = Q6_V_lo_W(p_t93), t94 = Q6_V_hi_W(p_t93);
+    HVX_VectorPair p_t95 = Q6_W_vdeal_VVR(t80, t72, -8);
+    HVX_Vector t95 = Q6_V_lo_W(p_t95), t96 = Q6_V_hi_W(p_t95);
+    d[0] = t81;
+    d[4] = t83;
+    d[1] = t85;
+    d[5] = t87;
+    d[8] = t89;
+    d[12] = t91;
+    d[9] = t93;
+    d[13] = t95;
+    d[2] = t82;
+    d[6] = t84;
+    d[3] = t86;
+    d[7] = t88;
+    d[10] = t90;
+    d[14] = t92;
+    d[11] = t94;
+    d[15] = t96;
+}
+
+// W tile conversion of one chunk, threaded over tiles (tiles are independent: no alignment constraint between threads)
+typedef struct {
+    struct htp_thread_trace * traces;
+    __fp16 *                  dst;       // fp16 tiles
+    const uint8_t *           src;       // raw slots of 1152 B
+    uint32_t                  n_tiles;
+    uint32_t                  per_task;
+} outprod_q8_wconv_state_t;
+
+static void outprod_q8_wconv_worker(unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    const outprod_q8_wconv_state_t * st = (const outprod_q8_wconv_state_t *) data;
+
+    const uint32_t t0 = i * st->per_task;
+    if (t0 >= st->n_tiles) {
+        return;
+    }
+    const uint32_t t1 = hex_smin(t0 + st->per_task, st->n_tiles);
+
+    struct htp_thread_trace * tr = &st->traces[i];
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_PREP, t0);
+    for (uint32_t t = t0; t < t1; t++) {
+        outprod_q8_dequant_tile(st->dst + (size_t) t * HMX_FP16_TILE_N_ELMS,
+                                st->src + (size_t) t * HTP_OUTPROD_Q8_SLOT_BYTES);
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_PREP, t0);
+}
+
+static void outprod_q8_wconv_threaded(struct htp_context * ctx, __fp16 * dst, const uint8_t * src, uint32_t n_tiles,
+                                      uint32_t n_threads) {
+    outprod_q8_wconv_state_t st;
+    st.traces   = ctx->trace;
+    st.dst      = dst;
+    st.src      = src;
+    st.n_tiles  = n_tiles;
+    st.per_task = (uint32_t) hmx_ceil_div(n_tiles, n_threads);
+
+    const uint32_t n_tasks = (uint32_t) hmx_ceil_div(n_tiles, st.per_task);
+    if (n_tasks <= 1) {
+        outprod_q8_wconv_worker(1, 0, &st);
+    } else {
+        worker_pool_run_func(ctx->worker_pool, outprod_q8_wconv_worker, &st, n_tasks);
+    }
+}
+
+// In-place transposes of n_tiles consecutive fp16 tiles (dY tiles -> HMX weight tiles; HMX output tiles -> the output
+// store's layout), threaded over tiles
+typedef struct {
+    __fp16 * tiles;
+    uint32_t n_tiles;
+    uint32_t per_task;
+} outprod_tr_state_t;
+
+static void outprod_tr_worker(unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    const outprod_tr_state_t * st = (const outprod_tr_state_t *) data;
+
+    const uint32_t t0 = i * st->per_task;
+    const uint32_t t1 = hex_smin(t0 + st->per_task, st->n_tiles);
+    for (uint32_t t = t0; t < t1; t++) {
+        HVX_Vector * p = (HVX_Vector *) (st->tiles + (size_t) t * HMX_FP16_TILE_N_ELMS);
+        outprod_tile_transpose_f16(p, p);
+    }
+}
+
+static void outprod_tr_threaded(struct htp_context * ctx, __fp16 * tiles, uint32_t n_tiles, uint32_t n_threads) {
+    if (n_tiles == 0) {
+        return;
+    }
+    outprod_tr_state_t st;
+    st.tiles    = tiles;
+    st.n_tiles  = n_tiles;
+    st.per_task = (uint32_t) hmx_ceil_div(n_tiles, n_threads);
+
+    const uint32_t n_tasks = (uint32_t) hmx_ceil_div(n_tiles, st.per_task);
+    if (n_tasks <= 1) {
+        outprod_tr_worker(1, 0, &st);
+    } else {
+        worker_pool_run_func(ctx->worker_pool, outprod_tr_worker, &st, n_tasks);
+    }
+}
+
+// Weight DMA of one Q8_0 chunk: in-tile columns [nt0, nt0 + ct) of out-tiles [kt0, kt0 + kt) -> raw slots c * kt + k.
+// One 2D descriptor per column: kt rows of 1088 B, source stride n_in_tiles * 1088 (24 bits, checked by the plan),
+// destination stride 1152. Only DMA reads W (extended mappings on v81). A failed push leaves earlier descriptors of the
+// chunk queued: the caller flushes the queue.
+static inline bool outprod_q8_push_chunk(dma_queue * q, uint8_t * raw, dma_addr_t w_base, uint32_t kt0, uint32_t kt,
+                                         uint32_t nt0, uint32_t ct, uint32_t n_in_tiles) {
+    for (uint32_t c = 0; c < ct; c++) {
+        const dma_addr_t src = w_base + ((dma_addr_t) kt0 * n_in_tiles + nt0 + c) * HTP_OUTPROD_Q8_TILE_BYTES;
+        if (!dma_queue_push(q, dma_make_data(raw + (size_t) c * kt * HTP_OUTPROD_Q8_SLOT_BYTES, src),
+                            HTP_OUTPROD_Q8_SLOT_BYTES, (size_t) n_in_tiles * HTP_OUTPROD_Q8_TILE_BYTES,
+                            HTP_OUTPROD_Q8_TILE_BYTES, kt)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Wait for the ct descriptors of one chunk, in push order; every one must land where it was pushed to. Returns the
+// chunk's raw buffer, NULL on an empty queue or an out-of-order completion.
+static inline uint8_t * outprod_q8_pop_chunk(dma_queue * q, uint32_t ct, uint32_t kt) {
+    uint8_t * first = NULL;
+    for (uint32_t c = 0; c < ct; c++) {
+        uint8_t * p = (uint8_t *) (uintptr_t) dma_queue_pop(q).dst;
+        if (!p) {
+            return NULL;
+        }
+        if (c == 0) {
+            first = p;
+        } else if (p != first + (size_t) c * kt * HTP_OUTPROD_Q8_SLOT_BYTES) {
+            return NULL;
+        }
+    }
+    return first;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 
 #define OUTPROD_FAIL(code, ...)              \
     do {                                     \
@@ -806,10 +1184,13 @@ int op_out_prod(struct htp_ops_context * octx) {
     if (!src0 || !src1 || !dst) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "missing tensor");
     }
-    if (kp->magic != HTP_OUTPROD_MAGIC || kp->kernel_type != HTP_OUTPROD_KERNEL_HMX_F16) {
-        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "bad kernel params (magic 0x%x type %d)", (unsigned) kp->magic,
-                     (int) kp->kernel_type);
+    if (kp->magic != HTP_OUTPROD_MAGIC ||
+        !((kp->kernel_type == HTP_OUTPROD_KERNEL_HMX_F16 && kp->wtype == HTP_TYPE_F16) ||
+          (kp->kernel_type == HTP_OUTPROD_KERNEL_HMX_Q8_0 && kp->wtype == HTP_TYPE_Q8_0))) {
+        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "bad kernel params (magic 0x%x type %d wtype %d)", (unsigned) kp->magic,
+                     (int) kp->kernel_type, (int) kp->wtype);
     }
+    const bool q8 = kp->kernel_type == HTP_OUTPROD_KERNEL_HMX_Q8_0;
     if (kp->probe < 0 || kp->probe >= HTP_OUTPROD_PROBE_COUNT) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "bad probe %d", (int) kp->probe);
     }
@@ -826,17 +1207,20 @@ int op_out_prod(struct htp_ops_context * octx) {
     if (rc != HTP_OUTPROD_OK) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "shape rejected: %s", htp_outprod_reject_str(rc));
     }
-    // the descriptors must describe exactly the planned shape
+    // the descriptors must describe exactly the planned shape (a repacked Q8_0 W: the host sends nb[1] = N / 32 * 34 and
+    // the flag HTP_TENSOR_REPACK; the tiles occupy (K / 32) * (N / 32) * 1088 = K * nb[1] bytes)
     if (src0->type != (uint32_t) kp->wtype || src1->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 ||
         src0->ne[0] != n || src0->ne[1] != k || src0->ne[2] != 1 || src0->ne[3] != 1 ||
-        src0->nb[0] != sizeof(__fp16) || src0->nb[1] != w_row_bytes ||
+        src0->nb[0] != (q8 ? HTP_OUTPROD_Q8_BLOCK_BYTES : sizeof(__fp16)) || src0->nb[1] != w_row_bytes ||
+        (q8 && ((src0->flags & HTP_TENSOR_REPACK) == 0 || (uint64_t) src0->size < (uint64_t) k * w_row_bytes)) ||
         src1->ne[0] != m || src1->ne[1] != k || src1->ne[2] != 1 || src1->ne[3] != 1 ||
         src1->nb[0] != act_stride * sizeof(float) || src1->nb[1] != sizeof(float) ||
         dst->ne[0] != n || dst->ne[1] != m || dst->ne[2] != 1 || dst->ne[3] != 1 ||
         dst->nb[0] != sizeof(float) || dst->nb[1] != dst_stride * sizeof(float)) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "tensors do not match the plan (k %u n %u m %u)", k, n, m);
     }
-    if (mc == 0 || mc % HMX_FP16_TILE_N_ROWS != 0 || nc == 0 || nc % HTP_OUTPROD_NC_STEP != 0 || nc > n) {
+    if (mc == 0 || mc % HMX_FP16_TILE_N_ROWS != 0 || nc == 0 || nc % htp_outprod_nc_step(kp->wtype) != 0 || nc > n ||
+        (q8 && nc / HTP_OUTPROD_TILE > HTP_OUTPROD_Q8_MAX_COLS)) {
         OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "bad chunks mc %u nc %u", mc, nc);
     }
     if (kp->n_threads <= 0 || kp->n_act_threads <= 0 || kp->n_act_threads > kp->n_threads ||
@@ -920,11 +1304,19 @@ int op_out_prod(struct htp_ops_context * octx) {
     const dma_addr_t act_base = src1->data + (dma_addr_t) m_start * act_stride * sizeof(float);
     float * const    dst_base = (float *) (uintptr_t) dst->data + (size_t) m_start * dst_stride;
 
-    const uint32_t n_chunks  = (n + nc - 1) / nc;
-    const uint32_t n_k_tiles = ks / HMX_FP16_TILE_N_COLS;
+    const uint32_t n_chunks   = (n + nc - 1) / nc;
+    const uint32_t n_k_tiles  = ks / HMX_FP16_TILE_N_COLS;
+    const uint32_t n_in_tiles = n / HTP_OUTPROD_TILE;  // Q8_0: in-tiles per tile row of W
 
-    FARF(HIGH, "out-prod: m %u (rows %u from %u) k %u = %u x %u n %u mc %u nc %u act-thr %u thr %u vtcm %zu/%zu probe %d", m,
-         m_rows, m_start, k, S, ks, n, mc, nc, n_act_threads, n_threads, L.total_bytes, ctx->vtcm_size, probe);
+    // Q8_0: two chunks of descriptors in flight (one per in-tile column) must fit in the weight queue's ring
+    if (q8 && 2 * (nc / HTP_OUTPROD_TILE) >= dma_queue_capacity(wq)) {
+        OUTPROD_FAIL(HTP_STATUS_INVAL_PARAMS, "N chunk %u: %u descriptors per chunk, DMA ring %u", nc, nc / HTP_OUTPROD_TILE,
+                     (unsigned) dma_queue_capacity(wq));
+    }
+
+    FARF(HIGH, "out-prod: %s m %u (rows %u from %u) k %u = %u x %u n %u mc %u nc %u act-thr %u thr %u vtcm %zu/%zu probe %d",
+         q8 ? "q8_0" : "f16", m, m_rows, m_start, k, S, ks, n, mc, nc, n_act_threads, n_threads, L.total_bytes,
+         ctx->vtcm_size, probe);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
 
@@ -934,14 +1326,17 @@ int op_out_prod(struct htp_ops_context * octx) {
 
     for (uint32_t mr = 0; mr < m_rows && status == HTP_STATUS_OK; mr += mc) {
         const uint32_t rows    = hex_smin(m_rows - mr, mc);
+        const uint32_t mt      = (rows + HMX_FP16_TILE_N_ROWS - 1) / HMX_FP16_TILE_N_ROWS;
         float * const  dst_blk = dst_base + (size_t) mr * dst_stride;
 
-        // one pass per K segment: dY columns and W rows [s * ks, (s + 1) * ks)
+        // one pass per K segment: dY columns and W rows [s * ks, (s + 1) * ks) (Q8_0: out-tiles [s * kt, (s + 1) * kt),
+        // whose first tile is at the same byte offset s * ks * w_row_bytes)
         for (uint32_t s = 0; s < S && status == HTP_STATUS_OK; s++) {
             const int        mode  = S == 1 ? OUTPROD_STORE_PLAIN : (s == 0 ? OUTPROD_STORE_FIRST : OUTPROD_STORE_ACC);
             const dma_addr_t w_seg = w_base + (dma_addr_t) s * ks * w_row_bytes;
 
-            // 1. activation tiles of this pass (the staging buffer overlaps group B: no weight window is in flight)
+            // 1. activation tiles of this pass (the staging buffer overlaps group B: no weight window is in flight);
+            //    Q8_0: transposed in place into the HMX weight tiles [o-pair][t][2]
             if (do_act) {
                 const dma_addr_t act_seg = act_base + ((dma_addr_t) mr * act_stride + (dma_addr_t) s * ks) * sizeof(float);
                 if (!outprod_act_threaded(ctx, v_act, act_seg, rows, ks, act_stride, n_act_threads, &div_act, &div_kseg,
@@ -950,35 +1345,58 @@ int op_out_prod(struct htp_ops_context * octx) {
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;
                 }
+                if (q8) {
+                    outprod_tr_threaded(ctx, v_act, mt * n_k_tiles, n_threads);
+                }
             }
 
             // 2. prologue: windows 0 and 1
-            if (!outprod_push_window(wq, v_wraw[0], w_seg, 0, hex_smin(n, nc), ks, w_row_bytes) ||
-                (n_chunks > 1 && !outprod_push_window(wq, v_wraw[1], w_seg, nc, hex_smin(n - nc, nc), ks, w_row_bytes))) {
+            bool pushed;
+            if (q8) {
+                pushed = outprod_q8_push_chunk(wq, (uint8_t *) v_wraw[0], w_seg, 0, n_k_tiles, 0,
+                                               hex_smin(n, nc) / HTP_OUTPROD_TILE, n_in_tiles) &&
+                         (n_chunks == 1 || outprod_q8_push_chunk(wq, (uint8_t *) v_wraw[1], w_seg, 0, n_k_tiles,
+                                                                 nc / HTP_OUTPROD_TILE,
+                                                                 hex_smin(n - nc, nc) / HTP_OUTPROD_TILE, n_in_tiles));
+            } else {
+                pushed = outprod_push_window(wq, v_wraw[0], w_seg, 0, hex_smin(n, nc), ks, w_row_bytes) &&
+                         (n_chunks == 1 ||
+                          outprod_push_window(wq, v_wraw[1], w_seg, nc, hex_smin(n - nc, nc), ks, w_row_bytes));
+            }
+            if (!pushed) {
                 FARF(ERROR, "out-prod: weight DMA push failed");
                 status = HTP_STATUS_INTERNAL_ERR;
                 break;
             }
 
-            // 3. pop W_i -> convert W_i -> push W_{i+2} -> HMX C_i -> wait C_{i-1}, store D_{i-1}
+            // 3. pop W_i -> convert W_i -> push W_{i+2} -> HMX C_i -> wait C_{i-1}, (Q8_0: transpose) store D_{i-1}
             for (uint32_t i = 0; i < n_chunks; ++i) {
                 const uint32_t nc0  = i * nc;
                 const uint32_t cols = hex_smin(n - nc0, nc);
+                const uint32_t ct   = cols / HTP_OUTPROD_TILE;
 
-                void * raw = (void *) (uintptr_t) dma_queue_pop(wq).dst;
+                void * raw = q8 ? (void *) outprod_q8_pop_chunk(wq, ct, n_k_tiles) : (void *) (uintptr_t) dma_queue_pop(wq).dst;
                 if (!raw) {
-                    FARF(ERROR, "out-prod: weight DMA pop returned nothing");
+                    FARF(ERROR, "out-prod: weight DMA pop returned nothing (or out of order)");
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;
                 }
 
                 if (do_conv) {
-                    outprod_wconv_threaded(ctx, v_wtile[i % 2], (const __fp16 *) raw, ks, cols, n_threads);
+                    if (q8) {
+                        outprod_q8_wconv_threaded(ctx, v_wtile[i % 2], (const uint8_t *) raw, ct * n_k_tiles, n_threads);
+                    } else {
+                        outprod_wconv_threaded(ctx, v_wtile[i % 2], (const __fp16 *) raw, ks, cols, n_threads);
+                    }
                 }
 
                 if (i + 2 < n_chunks) {
                     const uint32_t nc2 = (i + 2) * nc;
-                    if (!outprod_push_window(wq, raw, w_seg, nc2, hex_smin(n - nc2, nc), ks, w_row_bytes)) {
+                    const bool     ok  = q8 ? outprod_q8_push_chunk(wq, (uint8_t *) raw, w_seg, 0, n_k_tiles,
+                                                                    nc2 / HTP_OUTPROD_TILE,
+                                                                    hex_smin(n - nc2, nc) / HTP_OUTPROD_TILE, n_in_tiles)
+                                            : outprod_push_window(wq, raw, w_seg, nc2, hex_smin(n - nc2, nc), ks, w_row_bytes);
+                    if (!ok) {
                         FARF(ERROR, "out-prod: weight DMA push failed");
                         status = HTP_STATUS_INTERNAL_ERR;
                         break;
@@ -986,15 +1404,18 @@ int op_out_prod(struct htp_ops_context * octx) {
                 }
 
                 if (do_hmx) {
+                    // F16: activation dY tiles x weight W tiles; Q8_0: activation W^T tiles x weight dY^T tiles, output
+                    // tiles written [t-tile][in-tile] (outprod_core_dot_chunk_fp16_tr) and transposed before the store
                     outprod_hmx_job_t * job = &job_slots[i % 2];
                     job->output      = v_out[i % 2];
-                    job->activation  = v_act;
-                    job->weight      = v_wtile[i % 2];
+                    job->activation  = q8 ? v_wtile[i % 2] : v_act;
+                    job->weight      = q8 ? v_act : v_wtile[i % 2];
                     job->scales      = v_scales;
-                    job->n_row_tiles = (rows + HMX_FP16_TILE_N_ROWS - 1) / HMX_FP16_TILE_N_ROWS;
-                    job->n_col_tiles = cols / HMX_FP16_TILE_N_COLS;
+                    job->n_row_tiles = q8 ? ct : mt;
+                    job->n_col_tiles = q8 ? mt : ct;
                     job->n_dot_tiles = n_k_tiles;
-                    if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(outprod_hmx_worker_fn, job))) {
+                    if (!hmx_queue_push(ctx->hmx_queue,
+                                        hmx_queue_make_desc(q8 ? outprod_hmx_worker_tr_fn : outprod_hmx_worker_fn, job))) {
                         FARF(ERROR, "out-prod: HMX queue full");
                         status = HTP_STATUS_INTERNAL_ERR;
                         break;
@@ -1012,6 +1433,9 @@ int op_out_prod(struct htp_ops_context * octx) {
                         if (do_store) {
                             const uint32_t nc_prev   = (i - 1) * nc;
                             const uint32_t cols_prev = hex_smin(n - nc_prev, nc);
+                            if (q8) {
+                                outprod_tr_threaded(ctx, v_out[(i - 1) % 2], mt * (cols_prev / HTP_OUTPROD_TILE), n_threads);
+                            }
                             outprod_out_threaded(ctx, dst_blk + nc_prev, v_out[(i - 1) % 2], rows, cols_prev, dst_stride,
                                                  cols_prev, n_threads, mode);
                         }
@@ -1026,6 +1450,9 @@ int op_out_prod(struct htp_ops_context * octx) {
                 if (do_store) {
                     const uint32_t nc_last   = (n_chunks - 1) * nc;
                     const uint32_t cols_last = hex_smin(n - nc_last, nc);
+                    if (q8) {
+                        outprod_tr_threaded(ctx, v_out[(n_chunks - 1) % 2], mt * (cols_last / HTP_OUTPROD_TILE), n_threads);
+                    }
                     outprod_out_threaded(ctx, dst_blk + nc_last, v_out[(n_chunks - 1) % 2], rows, cols_last, dst_stride,
                                          cols_last, n_threads, mode);
                 }

@@ -6298,11 +6298,39 @@ static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bo
     return HTP_OUTPROD_OK;
 }
 
+// Q8_0 W must be in Tandem's repacked tile layout (htp/outprod-ops.h), which the DSP reads tile by tile:
+//   the extra carries GGML_HEXAGON_TENSOR_REPACK (set_tensor in a WEIGHTS-usage buffer, or init_tensor of a tensor that
+//   supports_op marked for repacking, as for MUL_MAT): accepted
+//   check_data (graph time): nothing else
+//   otherwise (supports_op): W not allocated yet (ggml_hexagon_supported_out_prod marks it for repacking), or allocated
+//   in a Hexagon WEIGHTS-usage buffer and not uploaded yet (set_tensor will repack it)
+static int ggml_hexagon_out_prod_check_q8_layout(const struct ggml_tensor * w, bool check_data) {
+    if (w->type != GGML_TYPE_Q8_0) {
+        return HTP_OUTPROD_OK;
+    }
+    const auto * extra = (const ggml_hexagon_tensor_extra *) w->extra;
+    if (extra && (extra->flags & GGML_HEXAGON_TENSOR_REPACK) != 0) {
+        return HTP_OUTPROD_OK;
+    }
+    if (check_data) {
+        return HTP_OUTPROD_REJ_W_REPACK;
+    }
+    if (!w->buffer) {
+        return HTP_OUTPROD_OK;
+    }
+    if (ggml_backend_buffer_is_hexagon(w->buffer) &&
+        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return HTP_OUTPROD_OK;
+    }
+    return HTP_OUTPROD_REJ_W_REPACK;
+}
+
 // Accepts exactly the MUL_MAT backward shape:
-//   src0 W [N = in, K = out] F16, contiguous 2D (N % 64 == 0, K % 32 == 0)
+//   src0 W [N = in, K = out] contiguous 2D, K % 32 == 0: F16 (N % 64 == 0), or Q8_0 (N % 32 == 0) in the repacked tile
+//        layout (see above; nputrain N4)
 //   src1 transposed view of a contiguous F32 dY [M][K]: ne = [M, K], nb1 = 4 (K contiguous), nb0 = row stride
 //   dst  dX [N, M] F32 contiguous
-// Everything else (generic OUT_PROD, batched/broadcast, F32 or quantized W, non-transposed b) stays unsupported.
+// Everything else (generic OUT_PROD, batched/broadcast, F32 or other quantized W, non-transposed b) stays unsupported.
 // check_data: graph time, the tensors must be allocated and pass every memory check (see above).
 static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, const struct ggml_tensor * dst,
                                       bool check_data, struct htp_outprod_kernel_params * kp) {
@@ -6319,7 +6347,7 @@ static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, 
         return HTP_OUTPROD_REJ_GATE;
     }
 
-    if (src0->type != GGML_TYPE_F16) {  // N4: GGML_TYPE_Q8_0 in the repacked tile layout
+    if (src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_Q8_0) {
         return HTP_OUTPROD_REJ_WTYPE;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -6351,12 +6379,17 @@ static int ggml_hexagon_out_prod_plan(const struct ggml_hexagon_session * sess, 
     if (rm != HTP_OUTPROD_OK) {
         return rm;
     }
+    const int rq = ggml_hexagon_out_prod_check_q8_layout(src0, check_data);
+    if (rq != HTP_OUTPROD_OK) {
+        return rq;
+    }
 
     int      probe    = 0;
     uint32_t nc_force = 0, ks_force = 0;
     ggml_hexagon_out_prod_probe_env(&probe, &nc_force, &ks_force);
 
-    return htp_outprod_make_params(kp, HTP_TYPE_F16, (uint32_t) src0->ne[1], (uint32_t) src0->ne[0],
+    const int wtype = src0->type == GGML_TYPE_Q8_0 ? HTP_TYPE_Q8_0 : HTP_TYPE_F16;
+    return htp_outprod_make_params(kp, wtype, (uint32_t) src0->ne[1], (uint32_t) src0->ne[0],
                                    (uint32_t) src1->ne[0], (uint32_t) src0->nb[1], (uint32_t) (src1->nb[0] / sizeof(float)),
                                    (uint32_t) (dst->nb[1] / sizeof(float)), sess->n_threads, (size_t) sess->vtcm_size,
                                    probe, nc_force, ks_force);
@@ -6368,6 +6401,10 @@ static bool ggml_hexagon_supported_out_prod(const struct ggml_hexagon_session * 
     if (r != HTP_OUTPROD_OK) {
         HEX_VERBOSE("ggml-hex: %s supported OUT_PROD: no (%s)\n", sess->c_name(), htp_outprod_reject_str(r));
         return false;
+    }
+    // a Q8_0 W not allocated yet: have init_tensor flag it for the repacked tile layout (as MUL_MAT does for its src0)
+    if (op->src[0]->type == GGML_TYPE_Q8_0 && !op->src[0]->buffer) {
+        sess->needs_repack.insert(op->src[0]);
     }
     return true;
 }

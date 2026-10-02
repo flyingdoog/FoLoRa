@@ -1,32 +1,37 @@
-// outprod-bench (nputrain milestones N2/N3): device test of the Hexagon OUT_PROD op, the frozen-weight input gradient of
+// outprod-bench (nputrain milestones N2-N4): device test of the Hexagon OUT_PROD op, the frozen-weight input gradient of
 // LoRA training, dX = ggml_out_prod(W, ggml_transpose(dY)), exactly as the training server will build it:
-//   W  [in, out] F16 in a WEIGHTS-usage buffer (usage set before the upload, as npu-gemm-server does)
+//   W  [in, out] F16 (GDN shapes) or Q8_0 (MLP and attention shapes; repacked into tiles by the upload) in a
+//      WEIGHTS-usage buffer (usage set before the upload, as npu-gemm-server does)
 //   dY [out, M]  F32 in an activation buffer; dYt = ggml_transpose(dY) bound with ggml_backend_view_init
 //   dX [in, M]   F32 in the same activation buffer
 // Built with the libraries of the same tree (tools/nputrain/outprod/build_bench.sh; the VM's build_tandem.sh builds it
-// into out-<tag>/bin and ships this source in out-<tag>/src). For each GDN F16 shape and token count it reports
-// (JSON lines):
+// into out-<tag>/bin and ships this source in out-<tag>/src). For each shape and token count it reports (JSON lines):
 //   the plan the backend runs (queried from the host library: ggml_backend_hexagon_out_prod_plan), or why it rejects
 //   time per call (host->device copy, compute, device->host copy; best and median of -r runs) and TFLOPS
 //   accuracy vs an fp64 reference of the fp32 inputs on token rows covering every 32-row tile (all rows with
-//   --full-ref), optionally also vs the ggml CPU backend running the same graph (--cpu): NMSE, worst per-row NMSE,
-//   max error / row max
+//   --full-ref; Q8_0: on the exact dequantized weights q * d), optionally also vs the ggml CPU backend running the same
+//   graph (--cpu): NMSE, worst per-row NMSE, max error / row max
 //   dx_hash (FNV-1a 64 of dX) and hkey: runs with other thread counts (GGML_HEXAGON_NHVX) and the same K split
 //   (--ks) must print the same hash for the same hkey (the simulator shows the bits do not depend on threads or chunks)
 //   repeatability: every timed call (dX poisoned with NaN before each) bit-identical to the first; again after an
 //   interleaved forward MUL_MAT on the same W; and the error after rewriting dY in place (stale-cache class)
 // Every graph_compute status is checked. An unsupported GDN shape is a failure (--allow-unsupported: report only).
 // --negative: per shape, graphs the backend must reject without crashing or poisoning the session (transposed view
-//   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer), each followed by the normal call, which must
-//   still give the same bits.
+//   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer; Q8_0: W uploaded to a plain buffer, i.e. not
+//   in the repacked tile layout), each followed by the normal call, which must still give the same bits.
+// --onehot (instead of the timed runs): dY rows one-hot at out indices o_t (tile edges and random), so dX row t is the
+//   backend's fp16 view of W row o_t; it must equal, bit for bit (value; +0 == -0), what the forward MUL_MAT returns
+//   for the same W buffer with one-hot activations (y[j][o] = W[o][i0 + j], all in columns in blocks of 256). For Q8_0
+//   this shows that the backward dequantizes exactly as the forward; also counts the weights whose fp16 view is not
+//   the IEEE fp16 rounding of q * d (information).
 // Probe mode (--probe): GGML_HEXAGON_OUTPROD_PROBE=<mode>,<nc>,<ksplit> (+ GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1) per run:
 //   1 weight DMA only, 2 + tile conversion, 3 everything but the output store, 0 full; for every K split of --probe-ks
 //   and N chunk of --probe-nc (0 = the solver's choice); reports time per call and the weight bytes the DMA moved per
 //   second.
 //
-// usage: outprod-bench [-d HTP0] [-m 32,64,429,744,840,1104,2048] [-s qkv,z,out,ab] [-r 5] [--ks S] [--cpu]
-//                      [--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256]
-//                      [--probe-ks 0] [--seed 1]
+// usage: outprod-bench [-d HTP0] [-m 32,64,429,744,840,1104,2048] [-s qkv,z,out,ab,gate,down,q,kv,o] [-r 5] [--ks S]
+//                      [--cpu] [--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256]
+//                      [--probe-ks 0] [--onehot] [--seed 1]
 // exit status: 0 if every case passed (NMSE <= 1e-6, row NMSE <= 1e-5, finite, bit-identical repeats, statuses)
 
 #include "ggml.h"
@@ -54,14 +59,29 @@
 struct shape {
     const char * name;
     int          in, out;  // W ne[0] = in (dX columns), ne[1] = out (contraction)
+    ggml_type    type;     // frozen weight type (mixed precision: GDN F16, the rest Q8_0)
 };
 
 static const shape SHAPES[] = {
-    {"qkv", 2560, 8192},  // linear_attn.in_proj_qkv
-    {"z",   2560, 4096},  // linear_attn.in_proj_z
-    {"out", 4096, 2560},  // linear_attn.out_proj
-    {"ab",  2560,   32},  // linear_attn.in_proj_a / in_proj_b
+    {"qkv",  2560, 8192, GGML_TYPE_F16},   // linear_attn.in_proj_qkv
+    {"z",    2560, 4096, GGML_TYPE_F16},   // linear_attn.in_proj_z
+    {"out",  4096, 2560, GGML_TYPE_F16},   // linear_attn.out_proj
+    {"ab",   2560,   32, GGML_TYPE_F16},   // linear_attn.in_proj_a / in_proj_b
+    {"gate", 2560, 9216, GGML_TYPE_Q8_0},  // mlp.gate_proj / up_proj
+    {"down", 9216, 2560, GGML_TYPE_Q8_0},  // mlp.down_proj
+    {"q",    2560, 8192, GGML_TYPE_Q8_0},  // self_attn.q_proj (with the output gate)
+    {"kv",   2560, 1024, GGML_TYPE_Q8_0},  // self_attn.k_proj / v_proj
+    {"o",    4096, 2560, GGML_TYPE_Q8_0},  // self_attn.o_proj
 };
+
+static int htp_wtype(ggml_type t) {
+    return t == GGML_TYPE_Q8_0 ? HTP_TYPE_Q8_0 : HTP_TYPE_F16;
+}
+
+// bytes of W read per call: every M block reads all of W (all K segments)
+static double w_bytes_per_block(const shape & sh) {
+    return (double) sh.in * sh.out * (sh.type == GGML_TYPE_Q8_0 ? 34.0 / 32.0 : 2.0);
+}
 
 typedef int (*out_prod_plan_fn_t)(ggml_backend_t backend, const ggml_tensor * op, int check_data, void * kp_out,
                                   size_t kp_size);
@@ -104,6 +124,31 @@ static void make_w(std::vector<ggml_fp16_t> & h, std::vector<float> & f, int in,
     }
     ggml_fp32_to_fp16_row(f.data(), h.data(), (int64_t) f.size());
     for (size_t i = 0; i < f.size(); i++) f[i] = ggml_fp16_to_fp32(h[i]);  // the reference uses the stored weight
+}
+
+// W of a shape as uploaded (bytes: F16 or plain ggml Q8_0 blocks; the Hexagon upload repacks Q8_0 into tiles) and the
+// reference weights f (F16: the stored value; Q8_0: the exact dequantization q * d). The F16 data is make_w's (the
+// F16 dx_hash values stay comparable with earlier packages); Q8_0: the same distribution from its own stream, quantized
+// with ggml's Q8_0 quantizer (rows of `in`, blocks of 32 along `in`).
+static void make_w_typed(const shape & sh, std::vector<uint8_t> & bytes, std::vector<float> & f, uint32_t seed) {
+    if (sh.type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> h;
+        make_w(h, f, sh.in, sh.out, seed);
+        bytes.resize(h.size() * sizeof(ggml_fp16_t));
+        memcpy(bytes.data(), h.data(), bytes.size());
+        return;
+    }
+    std::mt19937 rng(seed * 7919u + (uint32_t) sh.in * 31u + (uint32_t) sh.out + 0x51u);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    std::vector<float> w((size_t) sh.in * sh.out);
+    for (auto & v : w) {
+        const float mag = std::exp2(-10.0f + 6.0f * u(rng));
+        v = u(rng) < 0.5f ? -mag : mag;
+    }
+    bytes.resize(ggml_row_size(sh.type, sh.in) * sh.out);
+    ggml_quantize_chunk(sh.type, w.data(), bytes.data(), 0, sh.out, sh.in, nullptr);
+    f.resize(w.size());
+    ggml_get_type_traits(sh.type)->to_float(bytes.data(), f.data(), (int64_t) f.size());
 }
 
 // dY as the client sends it: per element sign and log-uniform magnitude over 22 binades, rows scaled to max ~2^12,
@@ -246,7 +291,9 @@ static plan_info query_plan(out_prod_plan_fn_t fn, ggml_backend_t be, const ggml
             p.reject = HTP_OUTPROD_REJ_PLAN;  // header skew between this program and the library
         }
     } else {
-        p.reject = htp_outprod_make_params(&p.kp, HTP_TYPE_F16, out, in, M, in * 2, out, in, 8, (size_t) 8 << 20, 0, 0, 0);
+        const int wt = htp_wtype(op->src[0]->type);
+        p.reject = htp_outprod_make_params(&p.kp, wt, out, in, M, htp_outprod_w_row_bytes(wt, in), out, in, 8,
+                                           (size_t) 8 << 20, 0, 0, 0);
     }
     return p;
 }
@@ -279,11 +326,18 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_tensor * dx_u  = ggml_out_prod(ctx, W, dyt_u);
     ggml_tensor * dx_o  = ggml_out_prod(ctx, W, dyt);        // placed over dY
     ggml_tensor * dx_w  = ggml_out_prod(ctx, W, dyt);        // in a WEIGHTS-usage buffer
+    // Q8_0: a copy of W uploaded to a plain buffer (no WEIGHTS usage, never seen by supports_op before its allocation):
+    // plain ggml blocks, not the repacked tiles the op reads
+    const bool    q8    = W->type == GGML_TYPE_Q8_0;
+    ggml_tensor * Wp    = q8 ? ggml_new_tensor_2d(ctx, W->type, in, out) : nullptr;
+    ggml_tensor * dx_p  = q8 ? ggml_out_prod(ctx, Wp, dyt) : nullptr;
     const size_t align = 256;
     const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx);
     const size_t off_dx = (dy_bytes + align - 1) / align * align;
     const size_t off_du = off_dx + (dx_bytes + align - 1) / align * align;
-    const size_t total  = off_du + dx_bytes + align;
+    const size_t off_dp = off_du + (dx_bytes + align - 1) / align * align;
+    const size_t off_wp = off_dp + (dx_bytes + align - 1) / align * align;
+    const size_t total  = q8 ? off_wp + ggml_nbytes(W) + align : off_du + dx_bytes + align;
     ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), total);
     ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), dx_bytes + align);
     if (!abuf || !wbuf) {
@@ -301,6 +355,14 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_backend_tensor_alloc(abuf, dx_u, abase + off_du);
     ggml_backend_tensor_alloc(abuf, dx_o, abase);  // overlaps dY
     ggml_backend_tensor_alloc(wbuf, dx_w, (char *) ggml_backend_buffer_get_base(wbuf));
+    if (q8) {
+        ggml_backend_tensor_alloc(abuf, dx_p, abase + off_dp);
+        ggml_backend_tensor_alloc(abuf, Wp, abase + off_wp);
+        std::vector<uint8_t> wb;
+        std::vector<float>   wfl;
+        make_w_typed(sh, wb, wfl, seed);
+        ggml_backend_tensor_set(Wp, wb.data(), 0, wb.size());
+    }
     ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
 
     auto graph_of = [&](ggml_tensor * t) {
@@ -338,8 +400,12 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
         {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND},
         {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP},
         {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF},
+        {"q8_w_not_repacked", dx_p, HTP_OUTPROD_REJ_W_REPACK},
     };
     for (const neg_case & c : cases) {
+        if (!c.t) {
+            continue;  // Q8_0 only
+        }
         const plan_info   p   = query_plan(plan_fn, be, c.t, true, in, out, M);
         const bool        sup = ggml_backend_supports_op(be, c.t);
         const ggml_status s   = ggml_backend_graph_compute(be, graph_of(c.t));
@@ -361,12 +427,101 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     return n_fail;
 }
 
+// --onehot: dX rows of one-hot dY rows vs the forward MUL_MAT's view of the same W buffer (see the top of this file).
+// Returns the number of failures.
+static int run_onehot(ggml_backend_t be, const shape & sh, ggml_tensor * W, const std::vector<float> & wf, int M,
+                      uint32_t seed) {
+    const int in = sh.in, out = sh.out;
+    const int B  = in % 256 == 0 ? 256 : 32;  // forward block: one-hot activations for in columns [i0, i0 + B)
+    if (in % B != 0 || M <= 0) {
+        printf("{\"onehot\": true, \"shape\": \"%s\", \"m\": %d, \"error\": \"in %% 32 != 0 or M <= 0\", "
+               "\"pass\": false}\n", sh.name, M);
+        return 1;
+    }
+    // out index per dY row: tile edges first, then random
+    std::vector<int> ot(M);
+    std::mt19937     rng(seed * 31337u + (uint32_t) out);
+    const int        fixed[] = {0, 1, 2, 31, 32, 33, 63, 64, out - 1, out - 32, out - 33, out / 2};
+    for (int t = 0; t < M; t++) {
+        ot[t] = t < (int) (sizeof(fixed) / sizeof(fixed[0])) ? std::min(std::max(fixed[t], 0), out - 1) : (int) (rng() % out);
+    }
+
+    ggml_init_params ap = {16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true};
+    ggml_context * ctx = ggml_init(ap);
+    ggml_tensor * dy  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out, M);
+    ggml_tensor * dyt = ggml_transpose(ctx, dy);
+    ggml_tensor * dx  = ggml_out_prod(ctx, W, dyt);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, in, B);
+    ggml_tensor * y   = ggml_mul_mat(ctx, W, x);
+    const size_t align = 256;
+    const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx), x_bytes = ggml_nbytes(x), y_bytes = ggml_nbytes(y);
+    const size_t off_dx = (dy_bytes + align - 1) / align * align;
+    const size_t off_x  = off_dx + (dx_bytes + align - 1) / align * align;
+    const size_t off_y  = off_x + (x_bytes + align - 1) / align * align;
+    ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), off_y + y_bytes + align);
+    if (!abuf) {
+        ggml_free(ctx);
+        printf("{\"onehot\": true, \"shape\": \"%s\", \"m\": %d, \"error\": \"allocation failed\", \"pass\": false}\n",
+               sh.name, M);
+        return 1;
+    }
+    char * abase = (char *) ggml_backend_buffer_get_base(abuf);
+    ggml_backend_tensor_alloc(abuf, dy, abase);
+    ggml_backend_view_init(dyt);
+    ggml_backend_tensor_alloc(abuf, dx, abase + off_dx);
+    ggml_backend_tensor_alloc(abuf, x, abase + off_x);
+    ggml_backend_tensor_alloc(abuf, y, abase + off_y);
+    ggml_cgraph * g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, dx);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+
+    const bool sup_b = ggml_backend_supports_op(be, dx), sup_f = ggml_backend_supports_op(be, y);
+    std::vector<float> hdy((size_t) out * M, 0.0f), hdx((size_t) in * M), hx((size_t) in * B, 0.0f), hy((size_t) out * B);
+    for (int t = 0; t < M; t++) hdy[(size_t) t * out + ot[t]] = 1.0f;
+    ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
+    poison(dx);
+    const bool ok_b = sup_b && ggml_backend_graph_compute(be, g) == GGML_STATUS_SUCCESS;
+    ggml_backend_tensor_get(dx, hdx.data(), 0, dx_bytes);
+
+    size_t differ_fwd = 0, differ_ieee = 0, nonfinite = 0, compared = 0;
+    bool   ok_f = sup_f;
+    for (int i0 = 0; i0 < in && ok_f; i0 += B) {
+        std::fill(hx.begin(), hx.end(), 0.0f);
+        for (int j = 0; j < B; j++) hx[(size_t) j * in + i0 + j] = 1.0f;  // row j of x: one-hot at in column i0 + j
+        ggml_backend_tensor_set(x, hx.data(), 0, x_bytes);
+        ok_f = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get(y, hy.data(), 0, y_bytes);  // y[j][o] = W[o][i0 + j] as the forward sees it
+        for (int t = 0; t < M && ok_f; t++) {
+            for (int j = 0; j < B; j++) {
+                const float b = hdx[(size_t) t * in + i0 + j], f = hy[(size_t) j * out + ot[t]];
+                if (!std::isfinite(b)) nonfinite++;
+                differ_fwd += !(b == f);
+                const float ieee = ggml_fp16_to_fp32(ggml_fp32_to_fp16(wf[(size_t) ot[t] * in + i0 + j]));
+                differ_ieee += !(b == ieee);
+                compared++;
+            }
+        }
+    }
+    const bool ok = ok_b && ok_f && differ_fwd == 0 && nonfinite == 0 && compared == (size_t) M * in;
+    printf("{\"onehot\": true, \"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, "
+           "\"supported\": %s, \"forward_supported\": %s, \"compute_ok\": %s, \"forward_ok\": %s, \"compared\": %zu, "
+           "\"differ_from_forward\": %zu, \"not_ieee_fp16_of_qd\": %zu, \"nonfinite\": %zu, \"pass\": %s}\n",
+           sh.name, ggml_type_name(sh.type), in, out, M, sup_b ? "true" : "false", sup_f ? "true" : "false",
+           ok_b ? "true" : "false", ok_f ? "true" : "false", compared, differ_fwd, differ_ieee, nonfinite,
+           ok ? "true" : "false");
+    fflush(stdout);
+    ggml_backend_buffer_free(abuf);
+    ggml_free(ctx);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     std::string dev_name = "HTP0", m_list = "32,64,429,744,840,1104,2048", s_list = "qkv,z,out", nc_list = "0,64,128,256",
                 ks_list = "0";
     int reps = 5, ref_rows_max = 64, ks_force = 0;
     uint32_t seed = 1;
-    bool use_cpu = false, full_ref = false, probe = false, negative = false, allow_unsupported = false;
+    bool use_cpu = false, full_ref = false, probe = false, negative = false, allow_unsupported = false, onehot = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -382,12 +537,13 @@ int main(int argc, char ** argv) {
         else if (a == "--probe") probe = true;
         else if (a == "--probe-nc") nc_list = next();
         else if (a == "--probe-ks") ks_list = next();
+        else if (a == "--onehot") onehot = true;
         else if (a == "--ref-rows") ref_rows_max = atoi(next().c_str());
         else if (a == "--seed") seed = (uint32_t) atoi(next().c_str());
         else {
-            fprintf(stderr, "usage: %s [-d HTP0] [-m 32,64,...] [-s qkv,z,out,ab] [-r 5] [--ks S] [--cpu] [--full-ref] "
-                            "[--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256] [--probe-ks 0,1,2,4] "
-                            "[--ref-rows 64] [--seed 1]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-d HTP0] [-m 32,64,...] [-s qkv,z,out,ab,gate,down,q,kv,o] [-r 5] [--ks S] [--cpu] "
+                            "[--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256] "
+                            "[--probe-ks 0,1,2,4] [--onehot] [--ref-rows 64] [--seed 1]\n", argv[0]);
             return 1;
         }
     }
@@ -418,9 +574,9 @@ int main(int argc, char ** argv) {
     }
     const char * nhvx = getenv("GGML_HEXAGON_NHVX");
     printf("{\"device\": \"%s\", \"bench_rev\": \"%s\", \"magic\": \"0x%08x\", \"plan_source\": \"%s\", \"reps\": %d, "
-           "\"ks_forced\": %d, \"nhvx_env\": \"%s\", \"probe\": %s, \"cpu_ref\": %s}\n",
+           "\"ks_forced\": %d, \"nhvx_env\": \"%s\", \"probe\": %s, \"cpu_ref\": %s, \"onehot\": %s}\n",
            dev_name.c_str(), OUTPROD_BENCH_REV, (unsigned) HTP_OUTPROD_MAGIC, plan_fn ? "host" : "assumed (8 MB, 8 threads)",
-           reps, ks_force, nhvx ? nhvx : "", probe ? "true" : "false", use_cpu ? "true" : "false");
+           reps, ks_force, nhvx ? nhvx : "", probe ? "true" : "false", use_cpu ? "true" : "false", onehot ? "true" : "false");
     fflush(stdout);
 
     int n_fail = 0;
@@ -428,30 +584,35 @@ int main(int argc, char ** argv) {
         if (("," + s_list + ",").find("," + std::string(sh.name) + ",") == std::string::npos) continue;
         const int in = sh.in, out = sh.out;
 
-        // weights: allocate, mark WEIGHTS, then upload (the server's order; on v81 this selects the DMA64 mapping)
-        std::vector<ggml_fp16_t> wh;
-        std::vector<float>       wf;
-        make_w(wh, wf, in, out, seed);
+        // weights: allocate, mark WEIGHTS, then upload (the server's order; on v81 this selects the DMA64 mapping; for
+        // Q8_0 the upload repacks into the tile layout)
+        std::vector<uint8_t> wb;
+        std::vector<float>   wf;
+        make_w_typed(sh, wb, wf, seed);
         ggml_init_params wp = {4 * ggml_tensor_overhead(), nullptr, true};
         ggml_context * wctx = ggml_init(wp);
-        ggml_tensor * W  = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, in, out);
+        ggml_tensor * W  = ggml_new_tensor_2d(wctx, sh.type, in, out);
         ggml_tensor * Wc = nullptr;
         ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
         if (!wbuf) { fprintf(stderr, "weight allocation failed\n"); return 1; }
         ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_backend_tensor_set(W, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(W, wb.data(), 0, wb.size());
         ggml_context *        wcctx = nullptr;
         ggml_backend_buffer_t wcbuf = nullptr;
-        if (cpu) {
+        if (cpu && !onehot) {
             wcctx = ggml_init(wp);
-            Wc    = ggml_new_tensor_2d(wcctx, GGML_TYPE_F16, in, out);
+            Wc    = ggml_new_tensor_2d(wcctx, sh.type, in, out);
             wcbuf = ggml_backend_alloc_ctx_tensors(wcctx, cpu);
-            ggml_backend_tensor_set(Wc, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(Wc, wb.data(), 0, wb.size());
         }
 
         bool negative_done = false;
         for (int M : ms) {
             if (M <= 0) continue;
+            if (onehot) {
+                n_fail += run_onehot(be, sh, W, wf, M, seed);
+                continue;
+            }
             // activation buffer with dY then dX, placed by hand as the server does (tensor_alloc + view_init)
             ggml_init_params ap = {16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true};
             ggml_context * ctx = ggml_init(ap);
@@ -483,8 +644,9 @@ int main(int argc, char ** argv) {
             const plan_info pl = query_plan(plan_fn, be, dx, true, in, out, M);
             if (!ggml_backend_supports_op(be, dx) || pl.reject != HTP_OUTPROD_OK) {
                 const bool fail = !allow_unsupported;
-                printf("{\"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"supported\": false, \"reason\": \"%s\", "
-                       "\"pass\": %s}\n", sh.name, in, out, M, htp_outprod_reject_str(pl.reject), fail ? "false" : "true");
+                printf("{\"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"supported\": false, "
+                       "\"reason\": \"%s\", \"pass\": %s}\n", sh.name, ggml_type_name(sh.type), in, out, M,
+                       htp_outprod_reject_str(pl.reject), fail ? "false" : "true");
                 fflush(stdout);
                 n_fail += fail;
                 ggml_backend_buffer_free(abuf);
@@ -492,9 +654,9 @@ int main(int argc, char ** argv) {
                 continue;
             }
             const htp_outprod_kernel_params & kp = pl.kp;
-            const double est_ms  = htp_outprod_est_ns(out, in, M, kp.k_split, kp.m_chunk, kp.n_chunk, in * 2) / 1e6;
+            const double est_ms  = htp_outprod_est_ns(kp.wtype, out, in, M, kp.k_split, kp.m_chunk, kp.n_chunk) / 1e6;
             const int    mblocks = (M + kp.m_chunk - 1) / kp.m_chunk;
-            const double w_bytes = (double) mblocks * in * out * 2;  // every M block reads all of W (all K segments)
+            const double w_bytes = mblocks * w_bytes_per_block(sh);
 
             std::vector<float> hdy, hdx((size_t) in * M), hdx2((size_t) in * M), hx((size_t) in * M, 0.25f);
             make_dy(hdy, out, M, seed);
@@ -595,14 +757,16 @@ int main(int argc, char ** argv) {
             if (have_cpu) {
                 snprintf(cpu_s, sizeof(cpu_s), ", \"cpu_nmse\": %.3e, \"cpu_row_nmse_max\": %.3e", ec.nmse, ec.row_nmse);
             }
-            printf("{\"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"ms_in\": %.3f, \"ms_compute\": %.3f, "
+            printf("{\"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"ms_in\": %.3f, "
+                   "\"ms_compute\": %.3f, "
                    "\"ms_compute_med\": %.3f, \"ms_out\": %.3f, \"tflops\": %.2f, \"plan\": {\"source\": \"%s\", "
                    "\"ksplit\": %d, \"mc\": %d, \"nc\": %d, \"mblocks\": %d, \"threads\": %d, \"act_threads\": %d, "
                    "\"vtcm\": %d, \"vtcm_budget\": %d, \"est_ms\": %.2f}, \"w_gbps\": %.1f, \"ref_rows\": %zu, "
                    "\"nmse\": %.3e, \"row_nmse_max\": %.3e, \"max_err_rel_rowmax\": %.3e, \"nonfinite\": %zu, "
                    "\"calls\": %d, \"repeat_identical\": %s, \"interleaved_identical\": %s, \"mutated_nmse\": %.3e%s, "
                    "\"hkey\": \"%s/m%d/ks%d\", \"dx_hash\": \"%016llx\", \"pass\": %s}\n",
-                   sh.name, in, out, M, best(t_in), best(t_cmp), med(t_cmp), best(t_out), flop / best(t_cmp) / 1e9,
+                   sh.name, ggml_type_name(sh.type), in, out, M, best(t_in), best(t_cmp), med(t_cmp), best(t_out),
+                   flop / best(t_cmp) / 1e9,
                    pl.from_host ? "host" : "assumed", (int) kp.k_split, (int) kp.m_chunk, (int) kp.n_chunk, mblocks,
                    (int) kp.n_threads, (int) kp.n_act_threads, (int) kp.vtcm_size, (int) kp.vtcm_budget, est_ms,
                    w_bytes / best(t_cmp) / 1e6, rows.size(), e.nmse, e.row_nmse, e.max_rel, e.nonfinite, n_calls,
@@ -615,7 +779,8 @@ int main(int argc, char ** argv) {
                 setenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW", "1", 1);
                 for (int ks : kss)
                 for (int nc : ncs) {
-                    if (nc > 0 && (nc % 64 != 0 || nc > in)) continue;
+                    const int step = (int) htp_outprod_nc_step(htp_wtype(sh.type));
+                    if (nc > 0 && (nc % step != 0 || nc > in)) continue;
                     for (int mode : {1, 2, 3, 0}) {
                         char env[64];
                         snprintf(env, sizeof(env), "%d,%d,%d", mode, nc, ks);
@@ -630,7 +795,8 @@ int main(int argc, char ** argv) {
                         }
                         const htp_outprod_kernel_params & pk = pp.kp;
                         const int    pmb  = (M + pk.m_chunk - 1) / pk.m_chunk;
-                        const double pest = htp_outprod_est_ns(out, in, M, pk.k_split, pk.m_chunk, pk.n_chunk, in * 2) / 1e6;
+                        const double pest = htp_outprod_est_ns(pk.wtype, out, in, M, pk.k_split, pk.m_chunk, pk.n_chunk) / 1e6;
+                        const bool   pq8  = pk.wtype == HTP_TYPE_Q8_0;
                         double tb = 1e30;
                         bool pok = true;
                         for (int r = 0; r < reps + 1; r++) {
@@ -639,13 +805,18 @@ int main(int argc, char ** argv) {
                             const double t2 = now_ms();
                             if (r > 0) tb = std::min(tb, t2 - t1);
                         }
-                        const double wb = (double) pmb * in * out * 2;
-                        printf("{\"probe\": true, \"shape\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, \"mode\": %d, "
-                               "\"ksplit\": %d, \"nc\": %d, \"mc\": %d, \"mblocks\": %d, \"row_bytes\": %d, \"src_stride\": %d, "
-                               "\"window_mb\": %.1f, \"ms\": %.3f, \"est_ms\": %.2f, \"w_gbps\": %.1f, \"ok\": %s}\n",
-                               sh.name, in, out, M, mode, (int) pk.k_split, (int) pk.n_chunk, (int) pk.m_chunk, pmb,
-                               (int) pk.n_chunk * 2, in * 2, (double) pk.k_seg * in * 2 / 1048576.0, tb, pest, wb / tb / 1e6,
-                               pok ? "true" : "false");
+                        // DMA rows: F16 one window row of nc fp16 (source stride one W row); Q8_0 one 1088-byte tile
+                        // (source stride one tile row of in/32 tiles)
+                        const double wb       = pmb * w_bytes_per_block(sh);
+                        const int    row_b    = pq8 ? HTP_OUTPROD_Q8_TILE_BYTES : (int) pk.n_chunk * 2;
+                        const int    stride_b = pq8 ? in / 32 * HTP_OUTPROD_Q8_TILE_BYTES : in * 2;
+                        printf("{\"probe\": true, \"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, "
+                               "\"mode\": %d, \"ksplit\": %d, \"nc\": %d, \"mc\": %d, \"mblocks\": %d, \"row_bytes\": %d, "
+                               "\"src_stride\": %d, \"window_mb\": %.1f, \"ms\": %.3f, \"est_ms\": %.2f, \"w_gbps\": %.1f, "
+                               "\"ok\": %s}\n",
+                               sh.name, ggml_type_name(sh.type), in, out, M, mode, (int) pk.k_split, (int) pk.n_chunk,
+                               (int) pk.m_chunk, pmb, row_b, stride_b, (double) pk.k_seg * pk.w_row_bytes / 1048576.0, tb,
+                               pest, wb / tb / 1e6, pok ? "true" : "false");
                         fflush(stdout);
                         n_fail += !pok;
                     }

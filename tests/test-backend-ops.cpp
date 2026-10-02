@@ -5434,7 +5434,8 @@ struct test_out_prod : public test_case {
 // GGML_OP_OUT_PROD as ggml's MUL_MAT backward builds it for a frozen weight (LoRA training input gradient):
 //   dX = ggml_out_prod(W, ggml_transpose(dY))     dX[t][i] = sum_o dY[t][o] * W[o][i]
 // W [in, out] is created in the weight context (a WEIGHTS-usage buffer: on Hexagon the same memory path as the
-// training server's weights, incl. the v81 extended mapping). dY [out, M] F32 holds gradients as the client sends them:
+// training server's weights, incl. the v81 extended mapping and, for Q8_0, the repacked tile layout). For a quantized W
+// the reference (CPU backend) uses the exact dequantized weights (Q8_0: q * d in f32). dY [out, M] F32 holds gradients as the client sends them:
 // per element a random sign and a log-uniform magnitude over 22 binades, each row scaled to a maximum of about 2^12;
 // rows t % 13 == 12 are all zero. Gate: NMSE <= 1e-6 over the whole output and for every token row separately.
 struct test_out_prod_dx : public test_case {
@@ -10560,8 +10561,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // frozen-weight input gradient dX = out_prod(W, transpose(dY)) at the Qwen3.5-4B shapes (nputrain, LoRA training).
     // F16: Gated DeltaNet projections (in, out): in_proj_qkv (2560, 8192), in_proj_z (2560, 4096), out_proj (4096, 2560),
-    // in_proj_a/b (2560, 32). Q8_0: attention and MLP (supported on Hexagon from milestone N4; until then reported as
-    // not supported). Token counts include non-multiples of 32 (real sample lengths) and the one-row case.
+    // in_proj_a/b (2560, 32). Q8_0 (Hexagon: milestone N4, repacked tiles): MLP gate/up (2560, 9216), down (9216, 2560),
+    // attention q (2560, 8192), k/v (2560, 1024), o (4096, 2560). Token counts include non-multiples of 32 (real sample
+    // lengths) and the one-row case.
     for (int64_t m : {1, 7, 32, 33, 64, 429, 744, 840, 1104, 2048}) {
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
@@ -10574,6 +10576,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 9216, m));
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 9216, 2560, m));
     }
+    test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 9216, 2560, 2048));
+    for (int64_t m : {1, 33, 429, 840}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 8192, m));
+    }
+    for (int64_t m : {1, 7, 32, 33, 64, 744, 1104, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 1024, m));
+    }
+    for (int64_t m : {1, 33, 840, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 4096, 2560, m));
+    }
     // the same shape through the generic test (W in a plain buffer, uniform data; gate 1e-6 like the cases above), and
     // near misses that must stay unsupported on backends that only take the backward shape: in % 64 != 0,
     // out % 32 != 0, F32 or F16 b, F32 a, batched
@@ -10584,6 +10596,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {2, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, false));
+    // Q8_0 W in a plain buffer (Hexagon: marked for the repacked layout at supports_op, as for MUL_MAT), and near misses:
+    // out % 32 != 0, F16 b
+    test_cases.emplace_back(new test_out_prod_tight(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 33, 4112, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2560, 33, 4096, {1, 1}, {1, 1}, true));
 
     // add_id
     for (ggml_type type_a : {GGML_TYPE_F32}) {
@@ -11887,6 +11904,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 32, m));
+    }
+    // the same for the Q8_0 MLP and attention shapes (N4), after the F16 ones
+    for (int64_t m : {429, 840, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 9216, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 9216, 2560, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 8192, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 1024, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 4096, 2560, m));
     }
 
     return test_cases;

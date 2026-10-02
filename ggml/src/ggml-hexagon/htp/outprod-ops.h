@@ -5,12 +5,27 @@
 //
 //   dX = ggml_out_prod(W, ggml_transpose(dY))        dX[t][i] = sum_o dY[t][o] * W[o][i]
 //
-//   src0 W    ne = [N = in, K = out]   the frozen weight as stored, row-major [out][in] (F16; Q8_0 tiled in N4)
+//   src0 W    ne = [N = in, K = out]   the frozen weight as stored: F16 row-major [out][in], or Q8_0 in Tandem's
+//                                      repacked tiles (below)
 //   src1 dY^T ne = [M, K], nb0 = act_stride * 4, nb1 = 4   transposed view of the contiguous F32 dY [M][out]
 //   dst  dX   ne = [N, M]  F32 contiguous, row-major [M][in]
 //
-// HMX mapping: activation = dY rows (M x K, the forward's activation layout), weight = W as [K rows][N cols] ->
-// [k-pair][n][2] tiles (hmx_interleave_cols_to_tiles), output = dX rows (the forward's output layout).
+// F16 (HTP_OUTPROD_KERNEL_HMX_F16): activation = dY rows (M x K, the forward's activation layout), weight = W as
+// [K rows][N cols] -> [k-pair][n][2] tiles (hmx_interleave_cols_to_tiles), output = dX rows (the forward's output layout).
+//
+// Q8_0 (HTP_OUTPROD_KERNEL_HMX_Q8_0, nputrain N4): W only in the layout set_tensor gives a WEIGHTS-usage (or repack-
+// marked) tensor (ggml-hexagon.cpp repack_q8_0_tiled): 32 out rows x 32 in columns per 1088-byte tile (int8 quant of
+// W[out = 32ct + row][in = 32kt + 2cp + j] at byte cp*64 + 2*row + j, then the 32 rows' fp16 scales), tiles ordered
+// [out-tile ct][in-tile kt]. There are no row-major rows; a 32 x 32 tile is the unit of access. Formulation (b) (route 1's
+// proposal, chosen by hexagon-sim measurement over a transposing dequant, tools/nputrain/outprod/sim/q8):
+//   the forward's per-tile dequant writes element (in, out) at halfword (in>>1)*64 + 2*out + (in&1), which is element
+//   for element the HMX activation tile of W^T (rows = in, k = out); so HMX computes dX^T[i][t] = sum_o W^T[i][o] dY[t][o]
+//   with activation = W^T tiles (forward dequant, unchanged: the backward's fp16 W is the forward's bit for bit),
+//   weight = dY tiles [t-tile][o-tile] made by the activation path and transposed in place to [o-pair][t][2], output
+//   tile (in-tile, t-tile) written at slot [t-tile][in-tile] and transposed in place to [t-pair][i][2] before the F16
+//   op's output store (plain or K-split). Weight DMA: per N chunk one 2D descriptor per in-tile column (ks/32 rows of
+//   1088 B, source stride (N/32)*1088, VTCM slot stride 1152), so N chunks are multiples of 32 and at most 64 tiles wide
+//   (two chunks of descriptors in flight in the 256-entry DMA ring).
 //
 // K split: K may be cut into S segments of k_seg = K / S rows of W. Each segment is a full pass of the pipeline over
 // [M block] x [N chunks] with its own activation tiles (dY columns of the segment) and weight windows (W rows of the
@@ -42,14 +57,22 @@
 extern "C" {
 #endif
 
-#define HTP_OUTPROD_MAGIC        0x4f505232u  // "OPR2": layout version of htp_outprod_kernel_params (OPR1: no K split)
+#define HTP_OUTPROD_MAGIC        0x4f505233u  // "OPR3": version of htp_outprod_kernel_params and its kernel types
+                                              // (OPR1: no K split; OPR2: F16 only; OPR3: + Q8_0)
 #define HTP_OUTPROD_TILE         32           // HMX tile edge (fp16 elements)
 #define HTP_OUTPROD_TILE_BYTES   2048         // one 32 x 32 fp16 tile
-#define HTP_OUTPROD_NC_STEP      64           // hmx_interleave_cols_to_tiles converts 64 columns (two tiles) per step
+#define HTP_OUTPROD_NC_STEP      64           // F16: hmx_interleave_cols_to_tiles converts 64 columns (two tiles) per step
+#define HTP_OUTPROD_NC_STEP_Q8   32           // Q8_0: one in-tile column
 #define HTP_OUTPROD_ACT_ROWS     4            // activation staging: 2 DMA steps x 2 rows per thread (minimum)
 #define HTP_OUTPROD_MAX_K        65535        // weight window rows per 2D DMA descriptor (16-bit nrows)
 #define HTP_OUTPROD_MAX_SPLIT    8            // K segments
 #define HTP_OUTPROD_ALIGN        128          // HVX vector / DMA row alignment
+
+#define HTP_OUTPROD_Q8_TILE_BYTES  1088       // repacked Q8_0 tile in DDR: 1024 int8 quants + 32 fp16 row scales
+#define HTP_OUTPROD_Q8_SLOT_BYTES  1152       // its VTCM slot (128-byte aligned), as the forward's aligned_tile_size
+#define HTP_OUTPROD_Q8_BLOCK_BYTES 34         // sizeof(block_q8_0): the tensor's nb[0]; nb[1] = N / 32 * 34
+#define HTP_OUTPROD_Q8_MAX_COLS    64         // in-tile columns (DMA descriptors) per N chunk; 2 chunks in flight
+#define HTP_OUTPROD_Q8_MAX_STRIDE  0xFFFFFFu  // 24-bit 2D descriptor source stride (N / 32 * 1088)
 
 // Plan time model (ns), used to rank (K split, N chunk, M block) candidates. Constants from the op1 probes on the
 // OnePlus 13T (v79, 2026-10-02, results/phone/op1-probe.jsonl; provisional for v81):
@@ -57,16 +80,27 @@ extern "C" {
 //   window spans more than ~24 MB of W (qkv: 8192 rows x 5120 B = 40 MB at 5.4 GB/s with 128 B rows)
 //   HMX about 14 TFLOPS; f32 read-modify-write of dX per extra K segment (8 bytes per element) at ~12 GB/s (not measured)
 //   t = max(t_weight_dma, t_hmx) + t_rmw + per pass (M block x K segment) prologue + per N chunk barriers
+// Q8_0 (provisional until the op3 device probe; hexagon-sim cycles per 32x32 tile scaled by 6-8 HVX threads at ~2 GHz,
+// tools/nputrain/outprod/sim/q8): W DMA of 1088-byte rows ~45 GB/s (same span rule); HVX per tile with all threads:
+// forward dequant ~6 ns, fp16 tile transpose ~9 ns, fp16 -> f32 output store ~14 ns; dY f32 DMA ~40 GB/s (serialized
+// at the start of each pass); HMX, RMW, pass and chunk costs as F16 (more dispatches per chunk)
+//   t = max(t_weight_dma, t_hmx, t_hvx) + t_rmw + t_dy + per pass prologue + per N chunk barriers
 #define HTP_OUTPROD_EST_SPAN        (24u << 20)
 #define HTP_OUTPROD_EST_FLOP_PER_NS 14000u
 #define HTP_OUTPROD_EST_RMW_MBPS    12000u
 #define HTP_OUTPROD_EST_PASS_NS     20000u
 #define HTP_OUTPROD_EST_CHUNK_NS    3000u
+#define HTP_OUTPROD_EST_Q8_DMA_MBPS 45000u
+#define HTP_OUTPROD_EST_Q8_WCONV_NS 6u
+#define HTP_OUTPROD_EST_Q8_TR_NS    9u
+#define HTP_OUTPROD_EST_Q8_STORE_NS 14u
+#define HTP_OUTPROD_EST_ACT_MBPS    40000u
+#define HTP_OUTPROD_EST_Q8_CHUNK_NS 4000u
 
 enum htp_outprod_kernel_type {
     HTP_OUTPROD_KERNEL_UNSUPPORTED = 0,
     HTP_OUTPROD_KERNEL_HMX_F16     = 1,   // W F16 row-major [K][N]; weight window DMA + cols_to_tiles
-    // N4: HTP_OUTPROD_KERNEL_HMX_Q8_0 = 2 (Tandem tiled Q8_0: 1088-byte 32x32 tiles, per-tile transposing dequant)
+    HTP_OUTPROD_KERNEL_HMX_Q8_0    = 2,   // W Tandem-repacked Q8_0 tiles; formulation (b), see the top of this file
 };
 
 // Probe modes (host env GGML_HEXAGON_OUTPROD_PROBE, for DMA / conversion microbenchmarks; never on by default).
@@ -74,19 +108,20 @@ enum htp_outprod_kernel_type {
 enum htp_outprod_probe {
     HTP_OUTPROD_PROBE_OFF   = 0,  // full op
     HTP_OUTPROD_PROBE_WDMA  = 1,  // weight window DMA only, with the op's schedule (every M block x K segment x N chunk)
-    HTP_OUTPROD_PROBE_WCONV = 2,  // weight DMA + weight tile conversion
-    HTP_OUTPROD_PROBE_NOOUT = 3,  // activation conversion + weight DMA + conversion + HMX, no output store
+    HTP_OUTPROD_PROBE_WCONV = 2,  // weight DMA + weight tile conversion (Q8_0: the per-tile dequant)
+    HTP_OUTPROD_PROBE_NOOUT = 3,  // activation conversion + weight DMA + conversion + HMX, no output store (Q8_0: the dY
+                                  // tile transpose included, the output tile transpose not)
     HTP_OUTPROD_PROBE_COUNT
 };
 
 // Rejections (host log and DSP FARF); 0 = supported. Host-only codes come after REJ_PLAN.
 enum htp_outprod_reject {
     HTP_OUTPROD_OK = 0,
-    HTP_OUTPROD_REJ_WTYPE,      // weight type not implemented (F16 only; Q8_0 in N4)
+    HTP_OUTPROD_REJ_WTYPE,      // weight type not implemented (F16 and Q8_0 only)
     HTP_OUTPROD_REJ_K,          // K == 0, K % 32 != 0 or K > 65535
-    HTP_OUTPROD_REJ_N,          // N == 0 or N % 64 != 0
+    HTP_OUTPROD_REJ_N,          // N == 0, N % 64 != 0 (F16) / N % 32 != 0 (Q8_0), or Q8_0 tile-row stride > 24 bits
     HTP_OUTPROD_REJ_M,          // M == 0
-    HTP_OUTPROD_REJ_W_STRIDE,   // W rows not contiguous (nb1 != N * 2)
+    HTP_OUTPROD_REJ_W_STRIDE,   // W rows not contiguous (F16 nb1 != N * 2, Q8_0 nb1 != N / 32 * 34)
     HTP_OUTPROD_REJ_ACT_STRIDE, // dY row stride < K or not a multiple of 32 floats
     HTP_OUTPROD_REJ_DST_STRIDE, // dX row stride < N or not a multiple of 32 floats
     HTP_OUTPROD_REJ_VTCM,       // no plan fits the VTCM budget (or the forced chunk / split is not possible)
@@ -101,6 +136,8 @@ enum htp_outprod_reject {
     HTP_OUTPROD_REJ_WEIGHT_BUF, // dY or dX in a WEIGHTS-usage buffer: an extended (DMA64) mapping on v81, which the DSP
                                 // rejects for dY and dX, and weight-flagged tensors get no DSP dirty-range cache flush
     HTP_OUTPROD_REJ_OVERLAP,    // dX overlaps dY or W
+    HTP_OUTPROD_REJ_W_REPACK,   // Q8_0 W not in the repacked tile layout (not uploaded through a WEIGHTS-usage buffer or
+                                // a tensor marked for repacking; the DSP checks HTP_TENSOR_REPACK too)
 };
 
 // Op-specific kernel params, carried in htp_op_desc.kernel_params (128 bytes). Separate from htp_mm_kernel_params,
@@ -109,17 +146,17 @@ struct htp_outprod_kernel_params {
     uint32_t magic;          // HTP_OUTPROD_MAGIC
     int32_t  kernel_type;    // enum htp_outprod_kernel_type
     int32_t  probe;          // enum htp_outprod_probe
-    int32_t  wtype;          // HTP_TYPE_F16
+    int32_t  wtype;          // HTP_TYPE_F16 or HTP_TYPE_Q8_0 (kernel_type HMX_F16 / HMX_Q8_0)
     int32_t  k;              // contraction = W ne[1] = out = src1 ne[1]
     int32_t  n;              // dst columns = W ne[0] = in
     int32_t  m;              // dst rows = tokens = src1 ne[0]
     int32_t  k_split;        // K segments S (1 = no split)
     int32_t  k_seg;          // rows of W per segment = K / S, multiple of 32
     int32_t  m_chunk;        // rows per M block, multiple of 32
-    int32_t  n_chunk;        // columns per N chunk, multiple of 64
-    int32_t  n_threads;      // HVX threads (weight conversion, output store)
+    int32_t  n_chunk;        // columns per N chunk, multiple of 64 (F16) / 32, at most 2048 (Q8_0)
+    int32_t  n_threads;      // HVX threads (weight conversion, output store, Q8_0 tile transposes)
     int32_t  n_act_threads;  // HVX threads for the activation conversion
-    int32_t  w_row_bytes;    // W nb[1]
+    int32_t  w_row_bytes;    // W nb[1] (F16 N * 2; Q8_0 N / 32 * 34, one 32-row tile row = 32 * nb[1])
     int32_t  act_stride;     // dY row stride in floats (src1 nb[0] / 4)
     int32_t  dst_stride;     // dX row stride in floats (dst nb[1] / 4)
     int32_t  vtcm_size;      // VTCM bytes used by the plan
@@ -141,7 +178,7 @@ static inline const char * htp_outprod_reject_str(int r) {
         case HTP_OUTPROD_OK:             return "ok";
         case HTP_OUTPROD_REJ_WTYPE:      return "weight type";
         case HTP_OUTPROD_REJ_K:          return "K (out) not a multiple of 32 or > 65535";
-        case HTP_OUTPROD_REJ_N:          return "N (in) not a multiple of 64";
+        case HTP_OUTPROD_REJ_N:          return "N (in) not a multiple of 64 (F16) / 32 (Q8_0)";
         case HTP_OUTPROD_REJ_M:          return "M == 0";
         case HTP_OUTPROD_REJ_W_STRIDE:   return "W rows not contiguous";
         case HTP_OUTPROD_REJ_ACT_STRIDE: return "dY row stride";
@@ -157,12 +194,23 @@ static inline const char * htp_outprod_reject_str(int r) {
         case HTP_OUTPROD_REJ_UNBOUND:    return "tensor not bound to a Hexagon buffer (ggml_backend_view_init missing?)";
         case HTP_OUTPROD_REJ_WEIGHT_BUF: return "dY or dX in a WEIGHTS-usage buffer (DMA64 mapping, no DSP cache flush)";
         case HTP_OUTPROD_REJ_OVERLAP:    return "dX overlaps dY or W";
+        case HTP_OUTPROD_REJ_W_REPACK:   return "Q8_0 W not in the repacked tile layout (needs a WEIGHTS-usage buffer)";
         default:                         return "unknown";
     }
 }
 
 static inline bool htp_outprod_wtype_supported(int wtype) {
-    return wtype == HTP_TYPE_F16;  // N4 adds HTP_TYPE_Q8_0 (repacked tiles only)
+    return wtype == HTP_TYPE_F16 || wtype == HTP_TYPE_Q8_0;  // Q8_0: repacked tiles only
+}
+
+// N chunk granularity of a weight type
+static inline uint32_t htp_outprod_nc_step(int wtype) {
+    return wtype == HTP_TYPE_Q8_0 ? HTP_OUTPROD_NC_STEP_Q8 : HTP_OUTPROD_NC_STEP;
+}
+
+// W row bytes (nb[1]) of a contiguous weight with N columns
+static inline uint32_t htp_outprod_w_row_bytes(int wtype, uint32_t n) {
+    return wtype == HTP_TYPE_Q8_0 ? n / 32 * HTP_OUTPROD_Q8_BLOCK_BYTES : n * 2;
 }
 
 // Shape and stride checks shared by host and DSP. Strides in bytes for W, in floats for dY and dX.
@@ -174,13 +222,14 @@ static inline int htp_outprod_check_shape(int wtype, uint32_t k, uint32_t n, uin
     if (k == 0 || k % HTP_OUTPROD_TILE != 0 || k > HTP_OUTPROD_MAX_K) {
         return HTP_OUTPROD_REJ_K;
     }
-    if (n == 0 || n % HTP_OUTPROD_NC_STEP != 0) {
+    if (n == 0 || n % htp_outprod_nc_step(wtype) != 0 ||
+        (wtype == HTP_TYPE_Q8_0 && (uint64_t) (n / 32) * HTP_OUTPROD_Q8_TILE_BYTES > HTP_OUTPROD_Q8_MAX_STRIDE)) {
         return HTP_OUTPROD_REJ_N;
     }
     if (m == 0) {
         return HTP_OUTPROD_REJ_M;
     }
-    if (w_row_bytes != n * 2) {
+    if (w_row_bytes != htp_outprod_w_row_bytes(wtype, n)) {
         return HTP_OUTPROD_REJ_W_STRIDE;
     }
     if (act_stride < k || act_stride % 32 != 0) {
@@ -199,8 +248,10 @@ static inline bool htp_outprod_split_valid(uint32_t k, uint32_t s) {
 
 // VTCM layout (byte offsets from the VTCM base) for one K segment of k rows. Always pipelined (double-buffered weight,
 // tile and output buffers).
-//   Group A (persistent): HMX column scales, fp16 activation tiles [mc/32][k/32]
-//   Group B (per N chunk): raw weight window [k][nc] fp16 x2, weight tiles [nc/32][k/32] x2, fp16 output tiles x2
+//   Group A (persistent): HMX column scales, fp16 dY tiles [mc/32][k/32] (F16: HMX activation; Q8_0: transposed in
+//   place, HMX weight)
+//   Group B (per N chunk): raw weight window x2 (F16: [k][nc] fp16; Q8_0: [nc/32][k/32] tile slots of 1152 B), fp16
+//   W tiles [nc/32][k/32] x2 (F16: HMX weight; Q8_0: W^T, HMX activation), fp16 output tiles x2
 //   Group C (activation f32 DMA staging) overlaps group B: it is used only at the start of a pass (M block x K
 //   segment), before any weight window of that pass is pushed and after the previous pass's last output store.
 struct htp_outprod_vtcm_layout {
@@ -225,14 +276,20 @@ static inline bool htp_outprod_layout_build(struct htp_outprod_vtcm_layout * L, 
     if (!htp_outprod_wtype_supported(wtype) || k == 0 || mc == 0 || nc == 0 || act_threads == 0) {
         return false;
     }
-    if (mc % HTP_OUTPROD_TILE != 0 || nc % HTP_OUTPROD_NC_STEP != 0 || k % HTP_OUTPROD_TILE != 0) {
+    if (mc % HTP_OUTPROD_TILE != 0 || nc % htp_outprod_nc_step(wtype) != 0 || k % HTP_OUTPROD_TILE != 0) {
+        return false;
+    }
+    const bool q8 = wtype == HTP_TYPE_Q8_0;
+    if (q8 && nc / HTP_OUTPROD_TILE > HTP_OUTPROD_Q8_MAX_COLS) {
         return false;
     }
 
     const size_t vec_dot = (size_t) k * sizeof(uint16_t);  // one fp16 row of K
 
     L->act_bytes   = hex_align_up((size_t) mc * vec_dot, HTP_OUTPROD_TILE_BYTES);
-    L->wraw_bytes  = hex_align_up((size_t) nc * vec_dot, HTP_OUTPROD_TILE_BYTES);  // K rows of nc fp16 (nc*2 % 128 == 0)
+    L->wraw_bytes  = q8 ? hex_align_up((size_t) (nc / HTP_OUTPROD_TILE) * (k / HTP_OUTPROD_TILE) * HTP_OUTPROD_Q8_SLOT_BYTES,
+                                       HTP_OUTPROD_TILE_BYTES)
+                        : hex_align_up((size_t) nc * vec_dot, HTP_OUTPROD_TILE_BYTES);  // K rows of nc fp16 (nc*2 % 128 == 0)
     L->wtile_bytes = hex_align_up((size_t) nc * vec_dot, HTP_OUTPROD_TILE_BYTES);
     L->out_bytes   = hex_align_up((size_t) mc * nc * sizeof(uint16_t), HTP_OUTPROD_TILE_BYTES);
 
@@ -276,9 +333,9 @@ static inline uint64_t htp_outprod_est_dma_mbps(uint32_t row_bytes, uint64_t spa
     return bw;
 }
 
-// Estimated time (ns) of one plan, the model described at the top of this file
-static inline uint64_t htp_outprod_est_ns(uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc, uint32_t nc,
-                                          uint32_t w_row_bytes) {
+// Estimated time (ns) of one F16 plan, the model described at the top of this file
+static inline uint64_t htp_outprod_est_f16_ns(uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc, uint32_t nc,
+                                              uint32_t w_row_bytes) {
     const uint64_t ks      = k / s;
     const uint64_t mblk    = (m + mc - 1) / mc;
     const uint64_t nchunks = (n + nc - 1) / nc;
@@ -292,10 +349,48 @@ static inline uint64_t htp_outprod_est_ns(uint32_t k, uint32_t n, uint32_t m, ui
     return (t_dma > t_hmx ? t_dma : t_hmx) + t_rmw + t_pass + t_chunk;
 }
 
-// Plan search over the K split S (1, 2, 4, 8: segments that are multiples of 32), the N chunk (multiple of 64,
-// descending) and, for each, the largest M block (multiple of 32) that fits; lowest estimated time wins, ties to the
-// smaller S, then the larger mc * nc. nc_force > 0 / ks_force > 0 restrict the search (microbenchmarks).
-// Returns false if nothing fits.
+// Estimated time (ns) of one Q8_0 plan (formulation (b)), the model described at the top of this file. Tile counts:
+// W tiles fetched and dequantized once per M block; dY tiles converted (DMA + f32 -> fp16) and transposed once per call
+// (each pass its K segment); output tiles transposed and stored once per K segment. HMX works on whole 32-row tiles.
+static inline uint64_t htp_outprod_est_q8_ns(uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc, uint32_t nc) {
+    const uint64_t ks      = k / s;
+    const uint64_t kt      = ks / HTP_OUTPROD_TILE;
+    const uint64_t mblk    = (m + mc - 1) / mc;
+    const uint64_t nchunks = (n + nc - 1) / nc;
+    const uint64_t mt      = (m / mc) * (mc / HTP_OUTPROD_TILE) + ((m % mc) + HTP_OUTPROD_TILE - 1) / HTP_OUTPROD_TILE;
+    const uint64_t nt      = n / HTP_OUTPROD_TILE;
+    const uint64_t w_tiles = mblk * (k / HTP_OUTPROD_TILE) * nt;
+    const uint64_t o_tiles = (uint64_t) s * mt * nt;
+    const uint64_t a_tiles = mt * (k / HTP_OUTPROD_TILE);
+    const uint64_t span    = ks / HTP_OUTPROD_TILE * nt * HTP_OUTPROD_Q8_TILE_BYTES;
+    const uint64_t bw      = span > HTP_OUTPROD_EST_SPAN ? HTP_OUTPROD_EST_Q8_DMA_MBPS / 2 : HTP_OUTPROD_EST_Q8_DMA_MBPS;
+    const uint64_t t_wtile = HTP_OUTPROD_Q8_TILE_BYTES * 1000 / bw;  // ns per W tile of DMA
+    const uint64_t t_dma   = w_tiles * t_wtile;
+    const uint64_t t_hmx   = 2ull * mt * HTP_OUTPROD_TILE * n * k / HTP_OUTPROD_EST_FLOP_PER_NS;
+    const uint64_t t_hvx   = w_tiles * HTP_OUTPROD_EST_Q8_WCONV_NS +
+                             o_tiles * (HTP_OUTPROD_EST_Q8_TR_NS + HTP_OUTPROD_EST_Q8_STORE_NS);
+    const uint64_t t_rmw   = (uint64_t) (s - 1) * m * n * 8 * 1000 / HTP_OUTPROD_EST_RMW_MBPS;
+    const uint64_t t_dy    = a_tiles * (HTP_OUTPROD_TILE * HTP_OUTPROD_TILE * 4 * 1000 / HTP_OUTPROD_EST_ACT_MBPS +
+                                        HTP_OUTPROD_EST_Q8_TR_NS);
+    const uint64_t passes  = mblk * s;
+    const uint64_t ct0     = (nc < n ? nc : n) / HTP_OUTPROD_TILE;
+    const uint64_t t_pass  = passes * (ct0 * kt * (t_wtile + HTP_OUTPROD_EST_Q8_WCONV_NS) + HTP_OUTPROD_EST_PASS_NS);
+    const uint64_t t_chunk = passes * nchunks * HTP_OUTPROD_EST_Q8_CHUNK_NS;
+    uint64_t       t       = t_dma > t_hmx ? t_dma : t_hmx;
+    t                      = t > t_hvx ? t : t_hvx;
+    return t + t_rmw + t_dy + t_pass + t_chunk;
+}
+
+static inline uint64_t htp_outprod_est_ns(int wtype, uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc,
+                                          uint32_t nc) {
+    return wtype == HTP_TYPE_Q8_0 ? htp_outprod_est_q8_ns(k, n, m, s, mc, nc)
+                                  : htp_outprod_est_f16_ns(k, n, m, s, mc, nc, htp_outprod_w_row_bytes(wtype, n));
+}
+
+// Plan search over the K split S (1, 2, 4, 8: segments that are multiples of 32), the N chunk (multiple of 64 for F16,
+// of 32 and at most 64 tiles for Q8_0, descending) and, for each, the largest M block (multiple of 32) that fits; lowest
+// estimated time wins, ties to the smaller S, then the larger mc * nc. nc_force > 0 / ks_force > 0 restrict the search
+// (microbenchmarks). Returns false if nothing fits.
 static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t m, uint32_t n_threads,
                                      size_t vtcm_budget, uint32_t nc_force, uint32_t ks_force,
                                      uint32_t * s_out, uint32_t * mc_out, uint32_t * nc_out, uint32_t * act_threads_out,
@@ -303,18 +398,19 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
     if (!htp_outprod_wtype_supported(wtype) || k == 0 || n == 0 || m == 0 || n_threads == 0) {
         return false;
     }
-    if (n % HTP_OUTPROD_NC_STEP != 0 || k % HTP_OUTPROD_TILE != 0) {
+    const uint32_t step   = htp_outprod_nc_step(wtype);
+    const uint32_t nc_max = wtype == HTP_TYPE_Q8_0 ? hex_smin(n, HTP_OUTPROD_Q8_MAX_COLS * HTP_OUTPROD_TILE) : n;
+    if (n % step != 0 || k % HTP_OUTPROD_TILE != 0) {
         return false;
     }
-    if (nc_force && (nc_force % HTP_OUTPROD_NC_STEP != 0 || nc_force > n)) {
+    if (nc_force && (nc_force % step != 0 || nc_force > nc_max)) {
         return false;
     }
     if (ks_force && !htp_outprod_split_valid(k, ks_force)) {
         return false;
     }
 
-    const uint32_t m_pad       = (uint32_t) hex_align_up(m, HTP_OUTPROD_TILE);
-    const uint32_t w_row_bytes = n * 2;
+    const uint32_t m_pad = (uint32_t) hex_align_up(m, HTP_OUTPROD_TILE);
 
     for (uint32_t act_threads = n_threads; act_threads >= 1; act_threads /= 2) {
         uint64_t best_t = UINT64_MAX;
@@ -327,7 +423,7 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
             }
             const uint32_t ks = k / s;
 
-            for (uint32_t nc = n; nc >= HTP_OUTPROD_NC_STEP; nc -= HTP_OUTPROD_NC_STEP) {
+            for (uint32_t nc = nc_max; nc >= step; nc -= step) {
                 if (nc_force && nc != nc_force) {
                     continue;
                 }
@@ -353,7 +449,7 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
                 const uint32_t mc = lo * HTP_OUTPROD_TILE;
                 htp_outprod_layout_build(&L, wtype, ks, mc, nc, act_threads);
 
-                const uint64_t t  = htp_outprod_est_ns(k, n, m, s, mc, nc, w_row_bytes);
+                const uint64_t t  = htp_outprod_est_ns(wtype, k, n, m, s, mc, nc);
                 const size_t   mn = (size_t) mc * nc;
                 if (t < best_t || (t == best_t && s == best_s && mn > best_mn)) {
                     best_t    = t;
@@ -402,7 +498,7 @@ static inline int htp_outprod_make_params(struct htp_outprod_kernel_params * p, 
         return HTP_OUTPROD_REJ_VTCM;
     }
 
-    p->kernel_type       = HTP_OUTPROD_KERNEL_HMX_F16;
+    p->kernel_type       = wtype == HTP_TYPE_Q8_0 ? HTP_OUTPROD_KERNEL_HMX_Q8_0 : HTP_OUTPROD_KERNEL_HMX_F16;
     p->probe             = (probe > 0 && probe < HTP_OUTPROD_PROBE_COUNT) ? probe : HTP_OUTPROD_PROBE_OFF;
     p->wtype             = wtype;
     p->k                 = (int32_t) k;
