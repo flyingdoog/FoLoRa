@@ -10586,6 +10586,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t m : {1, 33, 840, 2048}) {
         test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 4096, 2560, m));
     }
+    // Q8_0 with an odd number of 32-column in tiles (in % 64 == 32; the Hexagon Q8_0 path takes N % 32 == 0), also with
+    // a single 32-row out tile (K = 32)
+    test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2592, 1024, 33));
+    test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2592, 32, 7));
     // the same shape through the generic test (W in a plain buffer, uniform data; gate 1e-6 like the cases above), and
     // near misses that must stay unsupported on backends that only take the backward shape: in % 64 != 0,
     // out % 32 != 0, F32 or F16 b, F32 a, batched

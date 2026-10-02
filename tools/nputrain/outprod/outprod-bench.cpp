@@ -17,17 +17,22 @@
 //   interleaved forward MUL_MAT on the same W; and the error after rewriting dY in place (stale-cache class)
 // Every graph_compute status is checked. An unsupported GDN shape is a failure (--allow-unsupported: report only).
 // --negative: per shape, graphs the backend must reject without crashing or poisoning the session (transposed view
-//   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer; Q8_0: W uploaded to a plain buffer, i.e. not
-//   in the repacked tile layout), each followed by the normal call, which must still give the same bits.
+//   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer; Q8_0: W not in the repacked tile layout: uploaded
+//   to a plain buffer, uploaded to the device's HOST buffer type with WEIGHTS usage (llama.cpp's CPU-side weights; that
+//   buffer's upload does not repack), or a view of W; these three must be rejected at supports_op already), each
+//   followed by the normal call, which must still give the same bits.
 // --onehot (instead of the timed runs): dY rows one-hot at out indices o_t (tile edges and random), so dX row t is the
 //   backend's fp16 view of W row o_t; it must equal, bit for bit (value; +0 == -0), what the forward MUL_MAT returns
 //   for the same W buffer with one-hot activations (y[j][o] = W[o][i0 + j], all in columns in blocks of 256). For Q8_0
 //   this shows that the backward dequantizes exactly as the forward; also counts the weights whose fp16 view is not
-//   the IEEE fp16 rounding of q * d (information).
+//   the IEEE fp16 rounding of q * d (information). Q8_0 W rows o % 8 == 5 are scaled by 2^-12 before quantization, so
+//   their block scales and all their q * d are fp16 subnormals; and a second pass uses the one-hot value 2^-15 (an fp16
+//   subnormal) instead of 1 in dY and in the forward's activations: formulation (b) moves W from the HMX weight operand
+//   (forward) to the activation operand (backward) and dY the other way, so subnormals must be treated alike on both.
 // Probe mode (--probe): GGML_HEXAGON_OUTPROD_PROBE=<mode>,<nc>,<ksplit> (+ GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1) per run:
-//   1 weight DMA only, 2 + tile conversion, 3 everything but the output store, 0 full; for every K split of --probe-ks
-//   and N chunk of --probe-nc (0 = the solver's choice); reports time per call and the weight bytes the DMA moved per
-//   second.
+//   1 weight DMA only, 2 + tile conversion, 3 everything but the output store, 4 the activation path only, 0 full; for
+//   every K split of --probe-ks and N chunk of --probe-nc (0 = the solver's choice); reports time per call, the weight
+//   bytes the DMA moved per second next to the time model's rate for the plan, and the dY bytes per second.
 //
 // usage: outprod-bench [-d HTP0] [-m 32,64,429,744,840,1104,2048] [-s qkv,z,out,ab,gate,down,q,kv,o] [-r 5] [--ks S]
 //                      [--cpu] [--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256]
@@ -129,8 +134,14 @@ static void make_w(std::vector<ggml_fp16_t> & h, std::vector<float> & f, int in,
 // W of a shape as uploaded (bytes: F16 or plain ggml Q8_0 blocks; the Hexagon upload repacks Q8_0 into tiles) and the
 // reference weights f (F16: the stored value; Q8_0: the exact dequantization q * d). The F16 data is make_w's (the
 // F16 dx_hash values stay comparable with earlier packages); Q8_0: the same distribution from its own stream, quantized
-// with ggml's Q8_0 quantizer (rows of `in`, blocks of 32 along `in`).
-static void make_w_typed(const shape & sh, std::vector<uint8_t> & bytes, std::vector<float> & f, uint32_t seed) {
+// with ggml's Q8_0 quantizer (rows of `in`, blocks of 32 along `in`). tiny_rows (Q8_0, --onehot): rows o % 8 == 5 scaled
+// by 2^-12 first (|w| in [2^-22, 2^-16): block scales d and every q * d are fp16 subnormals).
+static bool w_row_tiny(int o) {
+    return o % 8 == 5;
+}
+
+static void make_w_typed(const shape & sh, std::vector<uint8_t> & bytes, std::vector<float> & f, uint32_t seed,
+                         bool tiny_rows = false) {
     if (sh.type == GGML_TYPE_F16) {
         std::vector<ggml_fp16_t> h;
         make_w(h, f, sh.in, sh.out, seed);
@@ -144,6 +155,13 @@ static void make_w_typed(const shape & sh, std::vector<uint8_t> & bytes, std::ve
     for (auto & v : w) {
         const float mag = std::exp2(-10.0f + 6.0f * u(rng));
         v = u(rng) < 0.5f ? -mag : mag;
+    }
+    if (tiny_rows) {
+        for (int o = 0; o < sh.out; o++) {
+            if (w_row_tiny(o)) {
+                for (int i = 0; i < sh.in; i++) w[(size_t) o * sh.in + i] *= 0x1p-12f;
+            }
+        }
     }
     bytes.resize(ggml_row_size(sh.type, sh.in) * sh.out);
     ggml_quantize_chunk(sh.type, w.data(), bytes.data(), 0, sh.out, sh.in, nullptr);
@@ -326,24 +344,35 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_tensor * dx_u  = ggml_out_prod(ctx, W, dyt_u);
     ggml_tensor * dx_o  = ggml_out_prod(ctx, W, dyt);        // placed over dY
     ggml_tensor * dx_w  = ggml_out_prod(ctx, W, dyt);        // in a WEIGHTS-usage buffer
-    // Q8_0: a copy of W uploaded to a plain buffer (no WEIGHTS usage, never seen by supports_op before its allocation):
-    // plain ggml blocks, not the repacked tiles the op reads
+    // Q8_0, W not in the repacked tiles the op reads: a copy of W uploaded to a plain buffer (no WEIGHTS usage, never
+    // seen by supports_op before its allocation); a copy in the device's HOST buffer type with WEIGHTS usage (where
+    // llama.cpp puts CPU-side weights; that buffer's upload is a memcpy: plain ggml blocks); a view of W (its own extra)
     const bool    q8    = W->type == GGML_TYPE_Q8_0;
+    ggml_backend_buffer_type_t hbt = q8 ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(be)) : nullptr;
     ggml_tensor * Wp    = q8 ? ggml_new_tensor_2d(ctx, W->type, in, out) : nullptr;
     ggml_tensor * dx_p  = q8 ? ggml_out_prod(ctx, Wp, dyt) : nullptr;
+    ggml_tensor * Wh    = hbt ? ggml_new_tensor_2d(ctx, W->type, in, out) : nullptr;
+    ggml_tensor * dx_h  = hbt ? ggml_out_prod(ctx, Wh, dyt) : nullptr;
+    ggml_tensor * Wv    = q8 ? ggml_view_2d(ctx, W, in, out, W->nb[1], 0) : nullptr;
+    ggml_tensor * dx_v  = q8 ? ggml_out_prod(ctx, Wv, dyt) : nullptr;
     const size_t align = 256;
     const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx);
+    const size_t dx_al  = (dx_bytes + align - 1) / align * align;
     const size_t off_dx = (dy_bytes + align - 1) / align * align;
-    const size_t off_du = off_dx + (dx_bytes + align - 1) / align * align;
-    const size_t off_dp = off_du + (dx_bytes + align - 1) / align * align;
-    const size_t off_wp = off_dp + (dx_bytes + align - 1) / align * align;
+    const size_t off_du = off_dx + dx_al;
+    const size_t off_dp = off_du + dx_al;  // Q8_0: dx_p, dx_h, dx_v, then Wp
+    const size_t off_dh = off_dp + dx_al;
+    const size_t off_dv = off_dh + dx_al;
+    const size_t off_wp = off_dv + dx_al;
     const size_t total  = q8 ? off_wp + ggml_nbytes(W) + align : off_du + dx_bytes + align;
     ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), total);
     ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), dx_bytes + align);
-    if (!abuf || !wbuf) {
+    ggml_backend_buffer_t hbuf = hbt ? ggml_backend_buft_alloc_buffer(hbt, ggml_nbytes(W) + align) : nullptr;
+    if (!abuf || !wbuf || (hbt && !hbuf)) {
         printf("{\"negative\": true, \"shape\": \"%s\", \"m\": %d, \"error\": \"allocation failed\"}\n", sh.name, M);
         if (abuf) ggml_backend_buffer_free(abuf);
         if (wbuf) ggml_backend_buffer_free(wbuf);
+        if (hbuf) ggml_backend_buffer_free(hbuf);
         ggml_free(ctx);
         return 1;
     }
@@ -356,12 +385,20 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_backend_tensor_alloc(abuf, dx_o, abase);  // overlaps dY
     ggml_backend_tensor_alloc(wbuf, dx_w, (char *) ggml_backend_buffer_get_base(wbuf));
     if (q8) {
-        ggml_backend_tensor_alloc(abuf, dx_p, abase + off_dp);
-        ggml_backend_tensor_alloc(abuf, Wp, abase + off_wp);
         std::vector<uint8_t> wb;
         std::vector<float>   wfl;
         make_w_typed(sh, wb, wfl, seed);
+        ggml_backend_tensor_alloc(abuf, dx_p, abase + off_dp);
+        ggml_backend_tensor_alloc(abuf, Wp, abase + off_wp);
         ggml_backend_tensor_set(Wp, wb.data(), 0, wb.size());
+        if (hbuf) {
+            ggml_backend_buffer_set_usage(hbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);  // before the upload, as llama.cpp
+            ggml_backend_tensor_alloc(hbuf, Wh, (char *) ggml_backend_buffer_get_base(hbuf));
+            ggml_backend_tensor_set(Wh, wb.data(), 0, wb.size());
+            ggml_backend_tensor_alloc(abuf, dx_h, abase + off_dh);
+        }
+        ggml_backend_view_init(Wv);
+        ggml_backend_tensor_alloc(abuf, dx_v, abase + off_dv);
     }
     ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
 
@@ -394,13 +431,16 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     struct neg_case {
         const char *  name;
         ggml_tensor * t;
-        int           want;  // expected reject code from the host's plan query
+        int           want;     // expected reject code from the host's plan query
+        bool          sup_off;  // supports_op must say no as well (otherwise reported only: it cannot see an unbound view)
     };
     const neg_case cases[] = {
-        {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND},
-        {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP},
-        {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF},
-        {"q8_w_not_repacked", dx_p, HTP_OUTPROD_REJ_W_REPACK},
+        {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND, false},
+        {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP, false},
+        {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF, false},
+        {"q8_w_not_repacked", dx_p, HTP_OUTPROD_REJ_W_REPACK, true},
+        {"q8_w_host_buffer", dx_h, HTP_OUTPROD_REJ_W_REPACK, true},
+        {"q8_w_view", dx_v, HTP_OUTPROD_REJ_W_REPACK, true},
     };
     for (const neg_case & c : cases) {
         if (!c.t) {
@@ -409,8 +449,7 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
         const plan_info   p   = query_plan(plan_fn, be, c.t, true, in, out, M);
         const bool        sup = ggml_backend_supports_op(be, c.t);
         const ggml_status s   = ggml_backend_graph_compute(be, graph_of(c.t));
-        bool ok = p.reject == c.want && s != GGML_STATUS_SUCCESS;  // supports_op is reported only: it cannot see an
-                                                                   // unbound view
+        bool ok = p.reject == c.want && s != GGML_STATUS_SUCCESS && !(c.sup_off && sup);
         const bool again = normal_again();
         ok = ok && again;
         n_fail += !ok;
@@ -423,6 +462,7 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
 
     ggml_backend_buffer_free(wbuf);
     ggml_backend_buffer_free(abuf);
+    if (hbuf) ggml_backend_buffer_free(hbuf);
     ggml_free(ctx);
     return n_fail;
 }
@@ -438,10 +478,10 @@ static int run_onehot(ggml_backend_t be, const shape & sh, ggml_tensor * W, cons
                "\"pass\": false}\n", sh.name, M);
         return 1;
     }
-    // out index per dY row: tile edges first, then random
+    // out index per dY row: tile edges first, two rows of the 2^-12-scaled set (Q8_0 data, see make_w_typed), then random
     std::vector<int> ot(M);
     std::mt19937     rng(seed * 31337u + (uint32_t) out);
-    const int        fixed[] = {0, 1, 2, 31, 32, 33, 63, 64, out - 1, out - 32, out - 33, out / 2};
+    const int        fixed[] = {0, 1, 2, 31, 32, 33, 63, 64, out - 1, out - 32, out - 33, out / 2, 5, 13};
     for (int t = 0; t < M; t++) {
         ot[t] = t < (int) (sizeof(fixed) / sizeof(fixed[0])) ? std::min(std::max(fixed[t], 0), out - 1) : (int) (rng() % out);
     }
@@ -477,43 +517,55 @@ static int run_onehot(ggml_backend_t be, const shape & sh, ggml_tensor * W, cons
     ggml_build_forward_expand(gf, y);
 
     const bool sup_b = ggml_backend_supports_op(be, dx), sup_f = ggml_backend_supports_op(be, y);
-    std::vector<float> hdy((size_t) out * M, 0.0f), hdx((size_t) in * M), hx((size_t) in * B, 0.0f), hy((size_t) out * B);
-    for (int t = 0; t < M; t++) hdy[(size_t) t * out + ot[t]] = 1.0f;
-    ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
-    poison(dx);
-    const bool ok_b = sup_b && ggml_backend_graph_compute(be, g) == GGML_STATUS_SUCCESS;
-    ggml_backend_tensor_get(dx, hdx.data(), 0, dx_bytes);
+    std::vector<float> hdy((size_t) out * M), hdx((size_t) in * M), hx((size_t) in * B), hy((size_t) out * B);
+    int n_fail = 0;
+    // one-hot value 1, then 2^-15 (an fp16 subnormal: dY on the HMX weight operand in the backward, x on the activation
+    // operand in the forward); the forward runs with the same value, so both compute W[o][i] * v
+    for (const float v : {1.0f, 0x1p-15f}) {
+        std::fill(hdy.begin(), hdy.end(), 0.0f);
+        for (int t = 0; t < M; t++) hdy[(size_t) t * out + ot[t]] = v;
+        ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
+        poison(dx);
+        const bool ok_b = sup_b && ggml_backend_graph_compute(be, g) == GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get(dx, hdx.data(), 0, dx_bytes);
 
-    size_t differ_fwd = 0, differ_ieee = 0, nonfinite = 0, compared = 0;
-    bool   ok_f = sup_f;
-    for (int i0 = 0; i0 < in && ok_f; i0 += B) {
-        std::fill(hx.begin(), hx.end(), 0.0f);
-        for (int j = 0; j < B; j++) hx[(size_t) j * in + i0 + j] = 1.0f;  // row j of x: one-hot at in column i0 + j
-        ggml_backend_tensor_set(x, hx.data(), 0, x_bytes);
-        ok_f = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
-        ggml_backend_tensor_get(y, hy.data(), 0, y_bytes);  // y[j][o] = W[o][i0 + j] as the forward sees it
-        for (int t = 0; t < M && ok_f; t++) {
-            for (int j = 0; j < B; j++) {
-                const float b = hdx[(size_t) t * in + i0 + j], f = hy[(size_t) j * out + ot[t]];
-                if (!std::isfinite(b)) nonfinite++;
-                differ_fwd += !(b == f);
-                const float ieee = ggml_fp16_to_fp32(ggml_fp32_to_fp16(wf[(size_t) ot[t] * in + i0 + j]));
-                differ_ieee += !(b == ieee);
-                compared++;
+        size_t differ_fwd = 0, differ_ieee = 0, nonfinite = 0, compared = 0, nonzero = 0, tiny = 0, tiny_nonzero = 0;
+        bool   ok_f = sup_f;
+        for (int i0 = 0; i0 < in && ok_f; i0 += B) {
+            std::fill(hx.begin(), hx.end(), 0.0f);
+            for (int j = 0; j < B; j++) hx[(size_t) j * in + i0 + j] = v;  // row j of x: one-hot at in column i0 + j
+            ggml_backend_tensor_set(x, hx.data(), 0, x_bytes);
+            ok_f = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(y, hy.data(), 0, y_bytes);  // y[j][o] = W[o][i0 + j] * v as the forward sees it
+            for (int t = 0; t < M && ok_f; t++) {
+                const bool row_tiny = sh.type == GGML_TYPE_Q8_0 && w_row_tiny(ot[t]);
+                for (int j = 0; j < B; j++) {
+                    const float b = hdx[(size_t) t * in + i0 + j], f = hy[(size_t) j * out + ot[t]];
+                    if (!std::isfinite(b)) nonfinite++;
+                    differ_fwd += !(b == f);
+                    const float ieee = ggml_fp16_to_fp32(ggml_fp32_to_fp16(wf[(size_t) ot[t] * in + i0 + j] * v));
+                    differ_ieee += !(b == ieee);
+                    nonzero += b != 0.0f;
+                    tiny += row_tiny;
+                    tiny_nonzero += row_tiny && b != 0.0f;
+                    compared++;
+                }
             }
         }
+        const bool ok = ok_b && ok_f && differ_fwd == 0 && nonfinite == 0 && compared == (size_t) M * in;
+        n_fail += !ok;
+        printf("{\"onehot\": true, \"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, "
+               "\"value\": %g, \"supported\": %s, \"forward_supported\": %s, \"compute_ok\": %s, \"forward_ok\": %s, "
+               "\"compared\": %zu, \"differ_from_forward\": %zu, \"not_ieee_fp16_of_qd\": %zu, \"nonzero\": %zu, "
+               "\"subnormal_w_rows_compared\": %zu, \"subnormal_w_rows_nonzero\": %zu, \"nonfinite\": %zu, \"pass\": %s}\n",
+               sh.name, ggml_type_name(sh.type), in, out, M, (double) v, sup_b ? "true" : "false",
+               sup_f ? "true" : "false", ok_b ? "true" : "false", ok_f ? "true" : "false", compared, differ_fwd,
+               differ_ieee, nonzero, tiny, tiny_nonzero, nonfinite, ok ? "true" : "false");
+        fflush(stdout);
     }
-    const bool ok = ok_b && ok_f && differ_fwd == 0 && nonfinite == 0 && compared == (size_t) M * in;
-    printf("{\"onehot\": true, \"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, "
-           "\"supported\": %s, \"forward_supported\": %s, \"compute_ok\": %s, \"forward_ok\": %s, \"compared\": %zu, "
-           "\"differ_from_forward\": %zu, \"not_ieee_fp16_of_qd\": %zu, \"nonfinite\": %zu, \"pass\": %s}\n",
-           sh.name, ggml_type_name(sh.type), in, out, M, sup_b ? "true" : "false", sup_f ? "true" : "false",
-           ok_b ? "true" : "false", ok_f ? "true" : "false", compared, differ_fwd, differ_ieee, nonfinite,
-           ok ? "true" : "false");
-    fflush(stdout);
     ggml_backend_buffer_free(abuf);
     ggml_free(ctx);
-    return ok ? 0 : 1;
+    return n_fail;
 }
 
 int main(int argc, char ** argv) {
@@ -544,6 +596,7 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "usage: %s [-d HTP0] [-m 32,64,...] [-s qkv,z,out,ab,gate,down,q,kv,o] [-r 5] [--ks S] [--cpu] "
                             "[--full-ref] [--negative] [--allow-unsupported] [--probe] [--probe-nc 0,64,128,256] "
                             "[--probe-ks 0,1,2,4] [--onehot] [--ref-rows 64] [--seed 1]\n", argv[0]);
+            fprintf(stderr, "probe modes per plan: 1 weight DMA, 2 + conversion, 3 no store, 4 activation path, 0 full\n");
             return 1;
         }
     }
@@ -588,7 +641,7 @@ int main(int argc, char ** argv) {
         // Q8_0 the upload repacks into the tile layout)
         std::vector<uint8_t> wb;
         std::vector<float>   wf;
-        make_w_typed(sh, wb, wf, seed);
+        make_w_typed(sh, wb, wf, seed, onehot);  // --onehot: Q8_0 rows with subnormal scales (see make_w_typed)
         ggml_init_params wp = {4 * ggml_tensor_overhead(), nullptr, true};
         ggml_context * wctx = ggml_init(wp);
         ggml_tensor * W  = ggml_new_tensor_2d(wctx, sh.type, in, out);
@@ -781,7 +834,7 @@ int main(int argc, char ** argv) {
                 for (int nc : ncs) {
                     const int step = (int) htp_outprod_nc_step(htp_wtype(sh.type));
                     if (nc > 0 && (nc % step != 0 || nc > in)) continue;
-                    for (int mode : {1, 2, 3, 0}) {
+                    for (int mode : {1, 2, 3, 4, 0}) {
                         char env[64];
                         snprintf(env, sizeof(env), "%d,%d,%d", mode, nc, ks);
                         setenv("GGML_HEXAGON_OUTPROD_PROBE", env, 1);
@@ -806,17 +859,21 @@ int main(int argc, char ** argv) {
                             if (r > 0) tb = std::min(tb, t2 - t1);
                         }
                         // DMA rows: F16 one window row of nc fp16 (source stride one W row); Q8_0 one 1088-byte tile
-                        // (source stride one tile row of in/32 tiles)
+                        // (source stride one tile row of in/32 tiles). w_gbps (W bytes per call / time) is the rate to
+                        // read in mode 1, next to the model's rate for the plan (window span rule); act_gbps (dY f32
+                        // bytes per call / time) in mode 4
                         const double wb       = pmb * w_bytes_per_block(sh);
                         const int    row_b    = pq8 ? HTP_OUTPROD_Q8_TILE_BYTES : (int) pk.n_chunk * 2;
                         const int    stride_b = pq8 ? in / 32 * HTP_OUTPROD_Q8_TILE_BYTES : in * 2;
+                        const double model_gbps =
+                            htp_outprod_est_wdma_mbps(pk.wtype, out, in, pk.k_split, pk.n_chunk) / 1000.0;
                         printf("{\"probe\": true, \"shape\": \"%s\", \"type\": \"%s\", \"in\": %d, \"out\": %d, \"m\": %d, "
                                "\"mode\": %d, \"ksplit\": %d, \"nc\": %d, \"mc\": %d, \"mblocks\": %d, \"row_bytes\": %d, "
                                "\"src_stride\": %d, \"window_mb\": %.1f, \"ms\": %.3f, \"est_ms\": %.2f, \"w_gbps\": %.1f, "
-                               "\"ok\": %s}\n",
+                               "\"w_gbps_model\": %.1f, \"act_gbps\": %.1f, \"ok\": %s}\n",
                                sh.name, ggml_type_name(sh.type), in, out, M, mode, (int) pk.k_split, (int) pk.n_chunk,
                                (int) pk.m_chunk, pmb, row_b, stride_b, (double) pk.k_seg * pk.w_row_bytes / 1048576.0, tb,
-                               pest, wb / tb / 1e6, pok ? "true" : "false");
+                               pest, wb / tb / 1e6, model_gbps, (double) M * out * 4 / tb / 1e6, pok ? "true" : "false");
                         fflush(stdout);
                         n_fail += !pok;
                     }

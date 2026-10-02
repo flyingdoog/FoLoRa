@@ -6217,11 +6217,12 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session 
 // plan the DSP rejects. MUL_MAT's eligibility check is not reused: it rejects nb0 > nb1, which is exactly our src1.
 
 // GGML_HEXAGON_OUTPROD_PROBE=<mode>[,<nc>[,<ksplit>]]: microbenchmark probe (enum htp_outprod_probe: 0 full op,
-// 1 weight DMA only, 2 + weight conversion, 3 everything but the output store), an optional forced N chunk (multiple of
-// 64) and an optional forced K split (1, 2, 4, 8); 0 = the solver's choice. Read on every call so that one benchmark
-// process can sweep. Unset: the normal op with the solver's plan. Probe modes 1-3 leave dX unwritten, so they also need
-// GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1, otherwise the mode is ignored; either way every plan with a probe mode logs a
-// warning (no static state here: a new global would move the existing ones, see the nputrain forward-identity check).
+// 1 weight DMA only, 2 + weight conversion, 3 everything but the output store, 4 the activation path only), an optional
+// forced N chunk (multiple of 64 for F16, 32 for Q8_0) and an optional forced K split (1, 2, 4, 8); 0 = the solver's
+// choice. Read on every call so that one benchmark process can sweep. Unset: the normal op with the solver's plan.
+// Probe modes 1-4 leave dX unwritten, so they also need GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1, otherwise the mode is
+// ignored; either way every plan with a probe mode logs a warning (no static state here: a new global would move the
+// existing ones, see the nputrain forward-identity check).
 static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, uint32_t * ks_force) {
     *probe    = 0;
     *nc_force = 0;
@@ -6298,15 +6299,30 @@ static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bo
     return HTP_OUTPROD_OK;
 }
 
-// Q8_0 W must be in Tandem's repacked tile layout (htp/outprod-ops.h), which the DSP reads tile by tile:
-//   the extra carries GGML_HEXAGON_TENSOR_REPACK (set_tensor in a WEIGHTS-usage buffer, or init_tensor of a tensor that
-//   supports_op marked for repacking, as for MUL_MAT): accepted
+// Q8_0 W must be in Tandem's repacked tile layout (htp/outprod-ops.h), which the DSP reads tile by tile. Only the
+// Hexagon device buffer's set_tensor repacks (and flags) a tensor. The Hexagon HOST buffer type shares init_tensor, so a
+// tensor marked for repacking gets GGML_HEXAGON_TENSOR_REPACK there too, but its set_tensor is a plain memcpy; and a view
+// has its own extra while its bytes are the parent's at view_offs, never repacked for the view. So:
+//   a view, a tensor with data but no buffer, or a tensor in any buffer other than a Hexagon device buffer (HOST, CPU or
+//   another backend's: its extra is not read): rejected, at supports_op already (the scheduler then keeps the node off
+//   this backend instead of failing the graph)
+//   in a device buffer, the extra carries GGML_HEXAGON_TENSOR_REPACK: accepted
 //   check_data (graph time): nothing else
-//   otherwise (supports_op): W not allocated yet (ggml_hexagon_supported_out_prod marks it for repacking), or allocated
-//   in a Hexagon WEIGHTS-usage buffer and not uploaded yet (set_tensor will repack it)
+//   otherwise (supports_op): W not allocated yet (no buffer, no data: ggml_hexagon_supported_out_prod marks it for
+//   repacking), or in a WEIGHTS-usage device buffer and not uploaded yet (set_tensor will repack it; a W uploaded
+//   before its buffer got WEIGHTS usage is only caught at graph time)
 static int ggml_hexagon_out_prod_check_q8_layout(const struct ggml_tensor * w, bool check_data) {
     if (w->type != GGML_TYPE_Q8_0) {
         return HTP_OUTPROD_OK;
+    }
+    if (w->view_src) {
+        return HTP_OUTPROD_REJ_W_REPACK;
+    }
+    if (!w->buffer) {
+        return (check_data || w->data) ? HTP_OUTPROD_REJ_W_REPACK : HTP_OUTPROD_OK;
+    }
+    if (w->buffer->iface.set_tensor != ggml_backend_hexagon_buffer_set_tensor) {
+        return HTP_OUTPROD_REJ_W_REPACK;
     }
     const auto * extra = (const ggml_hexagon_tensor_extra *) w->extra;
     if (extra && (extra->flags & GGML_HEXAGON_TENSOR_REPACK) != 0) {
@@ -6315,14 +6331,8 @@ static int ggml_hexagon_out_prod_check_q8_layout(const struct ggml_tensor * w, b
     if (check_data) {
         return HTP_OUTPROD_REJ_W_REPACK;
     }
-    if (!w->buffer) {
-        return HTP_OUTPROD_OK;
-    }
-    if (ggml_backend_buffer_is_hexagon(w->buffer) &&
-        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        return HTP_OUTPROD_OK;
-    }
-    return HTP_OUTPROD_REJ_W_REPACK;
+    return ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ? HTP_OUTPROD_OK
+                                                                                     : HTP_OUTPROD_REJ_W_REPACK;
 }
 
 // Accepts exactly the MUL_MAT backward shape:
@@ -6402,9 +6412,11 @@ static bool ggml_hexagon_supported_out_prod(const struct ggml_hexagon_session * 
         HEX_VERBOSE("ggml-hex: %s supported OUT_PROD: no (%s)\n", sess->c_name(), htp_outprod_reject_str(r));
         return false;
     }
-    // a Q8_0 W not allocated yet: have init_tensor flag it for the repacked tile layout (as MUL_MAT does for its src0)
-    if (op->src[0]->type == GGML_TYPE_Q8_0 && !op->src[0]->buffer) {
-        sess->needs_repack.insert(op->src[0]);
+    // a Q8_0 W not allocated yet (no buffer, no data, not a view): have init_tensor flag it for the repacked tile layout
+    // (as MUL_MAT does for its src0); the graph-time check then also requires the device buffer, whose set_tensor repacks
+    const struct ggml_tensor * w = op->src[0];
+    if (w->type == GGML_TYPE_Q8_0 && !w->buffer && !w->data && !w->view_src) {
+        sess->needs_repack.insert(w);
     }
     return true;
 }

@@ -81,10 +81,16 @@ extern "C" {
 //   HMX about 14 TFLOPS; f32 read-modify-write of dX per extra K segment (8 bytes per element) at ~12 GB/s (not measured)
 //   t = max(t_weight_dma, t_hmx) + t_rmw + per pass (M block x K segment) prologue + per N chunk barriers
 // Q8_0 (provisional until the op3 device probe; hexagon-sim cycles per 32x32 tile scaled by 6-8 HVX threads at ~2 GHz,
-// tools/nputrain/outprod/sim/q8): W DMA of 1088-byte rows ~45 GB/s (same span rule); HVX per tile with all threads:
-// forward dequant ~6 ns, fp16 tile transpose ~9 ns, fp16 -> f32 output store ~14 ns; dY f32 DMA ~40 GB/s (serialized
-// at the start of each pass); HMX, RMW, pass and chunk costs as F16 (more dispatches per chunk)
-//   t = max(t_weight_dma, t_hmx, t_hvx) + t_rmw + t_dy + per pass prologue + per N chunk barriers
+// tools/nputrain/outprod/sim/q8): W DMA of 1088-byte rows ~45 GB/s (same span rule: the S = 1 windows of gate/up and
+// down span 25.07 MB, just under it; the probe calibrates both); HVX per tile with all threads: forward dequant ~6 ns,
+// fp16 tile transpose ~9 ns, fp16 -> f32 output store ~14 ns; dY f32 DMA ~40 GB/s (serialized at the start of each
+// pass); HMX, RMW, pass and chunk costs as F16 (more dispatches per chunk). Every M block fetches and dequantizes all of
+// W, so DMA, HMX and HVX overlap per block (a block of a few rows is DMA-bound however busy the others are):
+//   t = sum over M blocks of max(t_weight_dma, t_hmx, t_hvx) + t_rmw + t_dy + per pass prologue + per N chunk barriers
+// The M blocks of a plan are balanced (both weight types): the solver finds the largest M block that fits, which fixes
+// the block count, then spreads the rows evenly over that many blocks (32-row multiples), so that no block is a
+// remainder of a few rows with a full weight pass. The F16 estimate depends on the block count only, so the F16 plans
+// keep their K split, N chunk and block count.
 #define HTP_OUTPROD_EST_SPAN        (24u << 20)
 #define HTP_OUTPROD_EST_FLOP_PER_NS 14000u
 #define HTP_OUTPROD_EST_RMW_MBPS    12000u
@@ -111,6 +117,8 @@ enum htp_outprod_probe {
     HTP_OUTPROD_PROBE_WCONV = 2,  // weight DMA + weight tile conversion (Q8_0: the per-tile dequant)
     HTP_OUTPROD_PROBE_NOOUT = 3,  // activation conversion + weight DMA + conversion + HMX, no output store (Q8_0: the dY
                                   // tile transpose included, the output tile transpose not)
+    HTP_OUTPROD_PROBE_ACT   = 4,  // activation path only, every pass (dY f32 DMA + fp16 tiles; Q8_0: + the in-place dY
+                                  // tile transpose): no weight DMA, no HMX, no store (calibrates t_dy of the model)
     HTP_OUTPROD_PROBE_COUNT
 };
 
@@ -349,36 +357,53 @@ static inline uint64_t htp_outprod_est_f16_ns(uint32_t k, uint32_t n, uint32_t m
     return (t_dma > t_hmx ? t_dma : t_hmx) + t_rmw + t_pass + t_chunk;
 }
 
+// Weight-window DMA bandwidth (MB/s) the model assumes for a plan with K split s and N chunk nc: F16 by row width and
+// window span, Q8_0 (1088-byte tile rows) by window span. Benchmarks print it next to the measured rate.
+static inline uint64_t htp_outprod_est_wdma_mbps(int wtype, uint32_t k, uint32_t n, uint32_t s, uint32_t nc) {
+    const uint64_t ks = k / s;
+    if (wtype == HTP_TYPE_Q8_0) {
+        const uint64_t span = ks / HTP_OUTPROD_TILE * (n / HTP_OUTPROD_TILE) * HTP_OUTPROD_Q8_TILE_BYTES;
+        return span > HTP_OUTPROD_EST_SPAN ? HTP_OUTPROD_EST_Q8_DMA_MBPS / 2 : HTP_OUTPROD_EST_Q8_DMA_MBPS;
+    }
+    return htp_outprod_est_dma_mbps(nc * 2, ks * htp_outprod_w_row_bytes(wtype, n));
+}
+
+// One Q8_0 M block of mtb row tiles (all K segments): weight DMA and dequant of all W tiles, HMX, transpose and store
+// of the block's output tiles of every segment; the three overlap (see the top of this file)
+static inline uint64_t htp_outprod_est_q8_block_ns(uint32_t k, uint32_t n, uint32_t s, uint64_t mtb, uint64_t t_wtile) {
+    const uint64_t w_tiles = (uint64_t) (k / HTP_OUTPROD_TILE) * (n / HTP_OUTPROD_TILE);
+    const uint64_t t_dma   = w_tiles * t_wtile;
+    const uint64_t t_hmx   = 2ull * mtb * HTP_OUTPROD_TILE * n * k / HTP_OUTPROD_EST_FLOP_PER_NS;
+    const uint64_t t_hvx   = w_tiles * HTP_OUTPROD_EST_Q8_WCONV_NS +
+                             (uint64_t) s * mtb * (n / HTP_OUTPROD_TILE) * (HTP_OUTPROD_EST_Q8_TR_NS + HTP_OUTPROD_EST_Q8_STORE_NS);
+    const uint64_t t       = t_dma > t_hmx ? t_dma : t_hmx;
+    return t > t_hvx ? t : t_hvx;
+}
+
 // Estimated time (ns) of one Q8_0 plan (formulation (b)), the model described at the top of this file. Tile counts:
 // W tiles fetched and dequantized once per M block; dY tiles converted (DMA + f32 -> fp16) and transposed once per call
 // (each pass its K segment); output tiles transposed and stored once per K segment. HMX works on whole 32-row tiles.
+// The blocks are mc rows each but the last (m - (blocks - 1) * mc rows).
 static inline uint64_t htp_outprod_est_q8_ns(uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc, uint32_t nc) {
-    const uint64_t ks      = k / s;
-    const uint64_t kt      = ks / HTP_OUTPROD_TILE;
-    const uint64_t mblk    = (m + mc - 1) / mc;
-    const uint64_t nchunks = (n + nc - 1) / nc;
-    const uint64_t mt      = (m / mc) * (mc / HTP_OUTPROD_TILE) + ((m % mc) + HTP_OUTPROD_TILE - 1) / HTP_OUTPROD_TILE;
-    const uint64_t nt      = n / HTP_OUTPROD_TILE;
-    const uint64_t w_tiles = mblk * (k / HTP_OUTPROD_TILE) * nt;
-    const uint64_t o_tiles = (uint64_t) s * mt * nt;
-    const uint64_t a_tiles = mt * (k / HTP_OUTPROD_TILE);
-    const uint64_t span    = ks / HTP_OUTPROD_TILE * nt * HTP_OUTPROD_Q8_TILE_BYTES;
-    const uint64_t bw      = span > HTP_OUTPROD_EST_SPAN ? HTP_OUTPROD_EST_Q8_DMA_MBPS / 2 : HTP_OUTPROD_EST_Q8_DMA_MBPS;
-    const uint64_t t_wtile = HTP_OUTPROD_Q8_TILE_BYTES * 1000 / bw;  // ns per W tile of DMA
-    const uint64_t t_dma   = w_tiles * t_wtile;
-    const uint64_t t_hmx   = 2ull * mt * HTP_OUTPROD_TILE * n * k / HTP_OUTPROD_EST_FLOP_PER_NS;
-    const uint64_t t_hvx   = w_tiles * HTP_OUTPROD_EST_Q8_WCONV_NS +
-                             o_tiles * (HTP_OUTPROD_EST_Q8_TR_NS + HTP_OUTPROD_EST_Q8_STORE_NS);
-    const uint64_t t_rmw   = (uint64_t) (s - 1) * m * n * 8 * 1000 / HTP_OUTPROD_EST_RMW_MBPS;
-    const uint64_t t_dy    = a_tiles * (HTP_OUTPROD_TILE * HTP_OUTPROD_TILE * 4 * 1000 / HTP_OUTPROD_EST_ACT_MBPS +
-                                        HTP_OUTPROD_EST_Q8_TR_NS);
-    const uint64_t passes  = mblk * s;
-    const uint64_t ct0     = (nc < n ? nc : n) / HTP_OUTPROD_TILE;
-    const uint64_t t_pass  = passes * (ct0 * kt * (t_wtile + HTP_OUTPROD_EST_Q8_WCONV_NS) + HTP_OUTPROD_EST_PASS_NS);
-    const uint64_t t_chunk = passes * nchunks * HTP_OUTPROD_EST_Q8_CHUNK_NS;
-    uint64_t       t       = t_dma > t_hmx ? t_dma : t_hmx;
-    t                      = t > t_hvx ? t : t_hvx;
-    return t + t_rmw + t_dy + t_pass + t_chunk;
+    const uint64_t ks       = k / s;
+    const uint64_t kt       = ks / HTP_OUTPROD_TILE;
+    const uint64_t mblk     = (m + mc - 1) / mc;
+    const uint64_t nchunks  = (n + nc - 1) / nc;
+    const uint64_t mt_full  = mc / HTP_OUTPROD_TILE;
+    const uint64_t mt_last  = (m - (mblk - 1) * mc + HTP_OUTPROD_TILE - 1) / HTP_OUTPROD_TILE;
+    const uint64_t mt       = (mblk - 1) * mt_full + mt_last;
+    const uint64_t a_tiles  = mt * (k / HTP_OUTPROD_TILE);
+    const uint64_t t_wtile  = HTP_OUTPROD_Q8_TILE_BYTES * 1000 / htp_outprod_est_wdma_mbps(HTP_TYPE_Q8_0, k, n, s, nc);
+    const uint64_t t_blocks = (mblk - 1) * htp_outprod_est_q8_block_ns(k, n, s, mt_full, t_wtile) +
+                              htp_outprod_est_q8_block_ns(k, n, s, mt_last, t_wtile);
+    const uint64_t t_rmw    = (uint64_t) (s - 1) * m * n * 8 * 1000 / HTP_OUTPROD_EST_RMW_MBPS;
+    const uint64_t t_dy     = a_tiles * (HTP_OUTPROD_TILE * HTP_OUTPROD_TILE * 4 * 1000 / HTP_OUTPROD_EST_ACT_MBPS +
+                                         HTP_OUTPROD_EST_Q8_TR_NS);
+    const uint64_t passes   = mblk * s;
+    const uint64_t ct0      = (nc < n ? nc : n) / HTP_OUTPROD_TILE;
+    const uint64_t t_pass   = passes * (ct0 * kt * (t_wtile + HTP_OUTPROD_EST_Q8_WCONV_NS) + HTP_OUTPROD_EST_PASS_NS);
+    const uint64_t t_chunk  = passes * nchunks * HTP_OUTPROD_EST_Q8_CHUNK_NS;
+    return t_blocks + t_rmw + t_dy + t_pass + t_chunk;
 }
 
 static inline uint64_t htp_outprod_est_ns(int wtype, uint32_t k, uint32_t n, uint32_t m, uint32_t s, uint32_t mc,
@@ -388,9 +413,10 @@ static inline uint64_t htp_outprod_est_ns(int wtype, uint32_t k, uint32_t n, uin
 }
 
 // Plan search over the K split S (1, 2, 4, 8: segments that are multiples of 32), the N chunk (multiple of 64 for F16,
-// of 32 and at most 64 tiles for Q8_0, descending) and, for each, the largest M block (multiple of 32) that fits; lowest
-// estimated time wins, ties to the smaller S, then the larger mc * nc. nc_force > 0 / ks_force > 0 restrict the search
-// (microbenchmarks). Returns false if nothing fits.
+// of 32 and at most 64 tiles for Q8_0, descending) and, for each, the largest M block (multiple of 32) that fits, which
+// sets the block count; the plan's M block spreads the rows evenly over that count (balanced, 32-row multiples, never
+// larger). Lowest estimated time wins, ties to the smaller S, then the larger largest-fitting M block * nc.
+// nc_force > 0 / ks_force > 0 restrict the search (microbenchmarks). Returns false if nothing fits.
 static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t m, uint32_t n_threads,
                                      size_t vtcm_budget, uint32_t nc_force, uint32_t ks_force,
                                      uint32_t * s_out, uint32_t * mc_out, uint32_t * nc_out, uint32_t * act_threads_out,
@@ -446,11 +472,14 @@ static inline bool htp_outprod_solve(int wtype, uint32_t k, uint32_t n, uint32_t
                         hi = mid - 1;
                     }
                 }
-                const uint32_t mc = lo * HTP_OUTPROD_TILE;
+                const uint32_t mc_fit = lo * HTP_OUTPROD_TILE;
+                // balanced M blocks: as many as with mc_fit, rows spread evenly (<= mc_fit, so the layout fits too)
+                const uint32_t blocks = (m + mc_fit - 1) / mc_fit;
+                const uint32_t mc     = (uint32_t) hex_align_up((m + blocks - 1) / blocks, HTP_OUTPROD_TILE);
                 htp_outprod_layout_build(&L, wtype, ks, mc, nc, act_threads);
 
                 const uint64_t t  = htp_outprod_est_ns(wtype, k, n, m, s, mc, nc);
-                const size_t   mn = (size_t) mc * nc;
+                const size_t   mn = (size_t) mc_fit * nc;
                 if (t < best_t || (t == best_t && s == best_s && mn > best_mn)) {
                     best_t    = t;
                     best_mn   = mn;

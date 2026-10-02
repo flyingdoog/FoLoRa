@@ -1144,22 +1144,17 @@ static inline bool outprod_q8_push_chunk(dma_queue * q, uint8_t * raw, dma_addr_
     return true;
 }
 
-// Wait for the ct descriptors of one chunk, in push order; every one must land where it was pushed to. Returns the
-// chunk's raw buffer, NULL on an empty queue or an out-of-order completion.
-static inline uint8_t * outprod_q8_pop_chunk(dma_queue * q, uint32_t ct, uint32_t kt) {
-    uint8_t * first = NULL;
+// Wait for the ct descriptors of one chunk, in push order; descriptor c must be the one pushed to slot c * kt of the
+// chunk's raw buffer `expected` (v_wraw[i % 2] for chunk i). Returns `expected`, or NULL on an empty queue or any other
+// destination (a descriptor not pushed by this chunk: the caller fails and flushes the queue).
+static inline uint8_t * outprod_q8_pop_chunk(dma_queue * q, uint32_t ct, uint32_t kt, uint8_t * expected) {
     for (uint32_t c = 0; c < ct; c++) {
-        uint8_t * p = (uint8_t *) (uintptr_t) dma_queue_pop(q).dst;
-        if (!p) {
-            return NULL;
-        }
-        if (c == 0) {
-            first = p;
-        } else if (p != first + (size_t) c * kt * HTP_OUTPROD_Q8_SLOT_BYTES) {
+        const uint8_t * p = (const uint8_t *) (uintptr_t) dma_queue_pop(q).dst;
+        if (p != expected + (size_t) c * kt * HTP_OUTPROD_Q8_SLOT_BYTES) {
             return NULL;
         }
     }
-    return first;
+    return expected;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1281,13 +1276,25 @@ int op_out_prod(struct htp_ops_context * octx) {
     }
 
     const int  probe    = kp->probe;
-    const bool do_act   = probe == HTP_OUTPROD_PROBE_OFF || probe == HTP_OUTPROD_PROBE_NOOUT;
+    const bool do_act   = probe == HTP_OUTPROD_PROBE_OFF || probe == HTP_OUTPROD_PROBE_NOOUT || probe == HTP_OUTPROD_PROBE_ACT;
+    const bool do_w     = probe != HTP_OUTPROD_PROBE_ACT;
     const bool do_conv  = probe != HTP_OUTPROD_PROBE_WDMA;
     const bool do_hmx   = probe == HTP_OUTPROD_PROBE_OFF || probe == HTP_OUTPROD_PROBE_NOOUT;
     const bool do_store = probe == HTP_OUTPROD_PROBE_OFF;
 
     const uint32_t n_threads     = (uint32_t) kp->n_threads;
     const uint32_t n_act_threads = (uint32_t) kp->n_act_threads;
+
+    // Every pop below expects the descriptor this op pushed (the weight pops check their destinations): a descriptor an
+    // earlier op left in one of the queues the op uses (thread t's for the activation path, thread 0's also for the
+    // weights) would be taken for one of ours. Wait for any such leftovers and drop them (none is expected).
+    for (uint32_t t = 0; t < n_threads; t++) {
+        if (!dma_queue_empty(ctx->dma[t])) {
+            FARF(ERROR, "out-prod: DMA queue %u holds %u descriptors at entry: flushed", t,
+                 (unsigned) dma_queue_depth(ctx->dma[t]));
+            dma_queue_flush(ctx->dma[t]);
+        }
+    }
 
     uint8_t * const base     = (uint8_t *) ctx->vtcm_base;
     __fp16 *        v_scales = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
@@ -1349,6 +1356,9 @@ int op_out_prod(struct htp_ops_context * octx) {
                     outprod_tr_threaded(ctx, v_act, mt * n_k_tiles, n_threads);
                 }
             }
+            if (!do_w) {
+                continue;  // HTP_OUTPROD_PROBE_ACT: the activation path only
+            }
 
             // 2. prologue: windows 0 and 1
             bool pushed;
@@ -1375,9 +1385,11 @@ int op_out_prod(struct htp_ops_context * octx) {
                 const uint32_t cols = hex_smin(n - nc0, nc);
                 const uint32_t ct   = cols / HTP_OUTPROD_TILE;
 
-                void * raw = q8 ? (void *) outprod_q8_pop_chunk(wq, ct, n_k_tiles) : (void *) (uintptr_t) dma_queue_pop(wq).dst;
-                if (!raw) {
-                    FARF(ERROR, "out-prod: weight DMA pop returned nothing (or out of order)");
+                // chunk i was pushed to v_wraw[i % 2] (prologue: 0 and 1; below: chunk i + 2 into chunk i's buffer)
+                void * raw = q8 ? (void *) outprod_q8_pop_chunk(wq, ct, n_k_tiles, (uint8_t *) v_wraw[i % 2])
+                                : (void *) (uintptr_t) dma_queue_pop(wq).dst;
+                if (raw != v_wraw[i % 2]) {
+                    FARF(ERROR, "out-prod: weight DMA pop of chunk %u: destination %p, expected %p", i, raw, v_wraw[i % 2]);
                     status = HTP_STATUS_INTERNAL_ERR;
                     break;
                 }
