@@ -6220,10 +6220,9 @@ static bool ggml_hexagon_supported_mul_mat_id(const struct ggml_hexagon_session 
 // 1 weight DMA only, 2 + weight conversion, 3 everything but the output store), an optional forced N chunk (multiple of
 // 64) and an optional forced K split (1, 2, 4, 8); 0 = the solver's choice. Read on every call so that one benchmark
 // process can sweep. Unset: the normal op with the solver's plan. Probe modes 1-3 leave dX unwritten, so they also need
-// GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1 (otherwise the mode is ignored); a warning is logged once per process.
+// GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1, otherwise the mode is ignored; either way every plan with a probe mode logs a
+// warning (no static state here: a new global would move the existing ones, see the nputrain forward-identity check).
 static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, uint32_t * ks_force) {
-    static std::atomic<bool> warned{ false };
-
     *probe    = 0;
     *nc_force = 0;
     *ks_force = 0;
@@ -6240,15 +6239,15 @@ static void ggml_hexagon_out_prod_probe_env(int * probe, uint32_t * nc_force, ui
             *ks_force = (uint32_t) strtoul(c + 1, NULL, 0);
         }
     }
-    const char * a     = getenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW");
-    const bool   allow = a && atoi(a) != 0;
-    if (!warned.exchange(true)) {
-        GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_OUTPROD_PROBE=%s: OUT_PROD runs a forced plan%s (benchmarks only)\n", s,
-                      *probe == 0 ? "" : allow ? " and a probe mode that does not write dX" :
-                      ", probe mode ignored (needs GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1)");
-    }
-    if (!allow) {
-        *probe = 0;
+    if (*probe != 0) {
+        const char * a     = getenv("GGML_HEXAGON_OUTPROD_PROBE_ALLOW");
+        const bool   allow = a && atoi(a) != 0;
+        GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_OUTPROD_PROBE=%s: %s\n", s,
+                      allow ? "OUT_PROD probe mode, dX is not written (benchmarks only)"
+                            : "probe mode ignored (needs GGML_HEXAGON_OUTPROD_PROBE_ALLOW=1)");
+        if (!allow) {
+            *probe = 0;
+        }
     }
 }
 
@@ -6298,9 +6297,6 @@ static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bo
     }
     return HTP_OUTPROD_OK;
 }
-
-// set once an OUT_PROD node has been planned at graph time: cached graphs are then re-checked on a cache hit
-static std::atomic<bool> ggml_hexagon_out_prod_seen{ false };
 
 // Accepts exactly the MUL_MAT backward shape:
 //   src0 W [N = in, K = out] F16, contiguous 2D (N % 64 == 0, K % 32 == 0)
@@ -7350,19 +7346,6 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);
     if (cache_hit) {
         nodes_ptr = &sess->cached_nodes;
-        // OUT_PROD plans were checked against the tensors' memory when the graph was cached: check it again
-        if (ggml_hexagon_out_prod_seen.load(std::memory_order_relaxed)) {
-            for (const auto & node : sess->cached_nodes) {
-                if (node.opcode == HTP_OP_OUT_PROD) {
-                    const int r = ggml_hexagon_out_prod_check_memory(node.node, true);
-                    if (r != HTP_OUTPROD_OK) {
-                        GGML_LOG_ERROR("ggml-hex: %s graph-compute OUT_PROD %s not supported: %s\n", sess->c_name(),
-                                       node.node->name, htp_outprod_reject_str(r));
-                        return GGML_STATUS_FAILED;
-                    }
-                }
-            }
-        }
     } else {
         // Tag fusable tensors in graph
         for (int i = 0; i < graph->n_nodes; i++) {
@@ -7484,7 +7467,6 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             } else if (node.opcode == HTP_OP_OUT_PROD) {
                 // reject before anything is enqueued: a DSP-side rejection would be a sticky error (abort at sync).
                 // There is no CPU fallback at this point: the graph fails (supports_op saw the tensors unallocated).
-                ggml_hexagon_out_prod_seen.store(true, std::memory_order_relaxed);
                 const int r = ggml_hexagon_out_prod_plan(sess, node.node, true,
                     (struct htp_outprod_kernel_params *) node.kernel_params);
                 if (r != HTP_OUTPROD_OK) {
@@ -7507,6 +7489,15 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     // Queue and execute
     for (const auto & node : *nodes_ptr) {
+        // a cached OUT_PROD plan was checked against the tensors' memory when the graph was cached: check it again
+        if (cache_hit && node.opcode == HTP_OP_OUT_PROD) {
+            const int r = ggml_hexagon_out_prod_check_memory(node.node, true);
+            if (r != HTP_OUTPROD_OK) {
+                GGML_LOG_ERROR("ggml-hex: %s graph-compute OUT_PROD %s not supported: %s\n", sess->c_name(),
+                               node.node->name, htp_outprod_reject_str(r));
+                return GGML_STATUS_FAILED;  // the nodes before it are enqueued; this one never reaches the DSP
+            }
+        }
         sess->enqueue_op(node);
     }
 
