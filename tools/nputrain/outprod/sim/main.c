@@ -7,9 +7,10 @@
 //   E. the whole op (op_out_prod: plan from outprod-ops.h, DMA, conversion, HMX, output) on real GDN shapes with small M,
 //      without and with a K split; outputs go to out-<case>.bin and cases.txt for the native checker (check.c, fp64
 //      reference); thread-count, chunking and repeat runs with the same K split are compared bit for bit here; canaries
-//      around dX catch out-of-bounds stores; probe modes must leave dX untouched; corrupted kernel params (magic,
-//      tensor/plan mismatch, too little VTCM, bad split, fastdiv values that differ from the DSP's) and a VTCM base that
-//      is not 2 KB aligned are rejected with dX untouched.
+//      around dX catch out-of-bounds stores; probe modes (incl. 4, the activation path only) must leave dX untouched;
+//      corrupted kernel params (magic, tensor/plan mismatch, too little VTCM, bad split, fastdiv values that differ from
+//      the DSP's) and a VTCM base that is not 2 KB aligned are rejected with dX untouched; DMA descriptors left in the
+//      queues before a call are flushed by the op (output unchanged); every queue the op used is empty after it.
 //   F. K-split saturation flags, exact: rows whose first-segment partial overflows or reaches 65504 must come out +inf
 //      with a split and exact without; both row parities of the HMX output tile
 //   G. output stores of fp16 specials (65504, inf, NaN, subnormal): what the plain path writes, and the split path's flags
@@ -340,8 +341,21 @@ struct op_case {
     uint32_t     ks_force;       // K split (0: solver's choice)
     const char * same_as;        // bit-identical to this earlier case
     int          corrupt;        // 1: bad magic, 2: tensor/plan mismatch, 3: DSP VTCM smaller than the plan, 4: bad split,
-                                 // 5: fastdiv value differs from the DSP's, 6: VTCM base not 2 KB aligned
+                                 // 5: fastdiv value differs from the DSP's, 6: VTCM base not 2 KB aligned; 7: not a
+                                 // rejection, stale DMA descriptors in queues 0 and 1 before the call (see push_stale)
 };
+
+// corrupt 7: one 2D descriptor (4 rows of 128 B, DDR -> the last 4 KB of VTCM) in each of the queues 0 and 1 (those the
+// op uses), as an earlier op could have left them; the op must drain them before its first pop
+static void push_stale(uint32_t nthr) {
+    static uint8_t src[512] __attribute__((aligned(128)));
+    for (uint32_t q = 0; q < 2 && q < nthr; q++) {
+        uint8_t * dst = g_vtcm + g_vtcm_total - 4096 + q * 1024;
+        if (!dma_queue_push(g_dmaq[q], dma_make_data(dst, src), 128, 128, 128, 4)) {
+            printf("  stale push failed\n");
+        }
+    }
+}
 
 #define MAX_KEEP 32
 static const char * keep_name[MAX_KEEP];
@@ -453,13 +467,23 @@ static void run_op_case(const struct op_case * c) {
     octx->src[0] = &t0;
     octx->src[1] = &t1;
     octx->dst    = &td;
+    if (c->corrupt == 7) {
+        push_stale(c->n_threads);
+    }
+    const bool rejected = c->corrupt != 0 && c->corrupt != 7;
 
     const uint64_t c0     = cycles();
     const int      status = op_out_prod(octx);
     const uint64_t c1     = cycles();
 
+    // every DMA queue the op used must be empty after it (corrupt 7: including the leftovers)
+    uint32_t qleft = 0;
+    for (uint32_t q = 0; q < c->n_threads; q++) {
+        qleft += dma_queue_depth(g_dmaq[q]);
+    }
+
     // canaries: guard rows, row padding; with a probe or a rejected op the whole of dX must be untouched
-    const bool untouched = c->probe != 0 || c->corrupt != 0;
+    const bool untouched = c->probe != 0 || rejected;
     uint64_t   cbad      = 0;
     for (size_t r = 0; r < rows_alloc; r++) {
         for (uint32_t j = 0; j < dst_stride; j++) {
@@ -507,8 +531,8 @@ static void run_op_case(const struct op_case * c) {
         }
     }
 
-    const int want_status = c->corrupt == 3 ? HTP_STATUS_VTCM_TOO_SMALL : (c->corrupt ? HTP_STATUS_INVAL_PARAMS : HTP_STATUS_OK);
-    bool ok = status == want_status && cbad == 0 && nonfinite == 0;
+    const int want_status = c->corrupt == 3 ? HTP_STATUS_VTCM_TOO_SMALL : (rejected ? HTP_STATUS_INVAL_PARAMS : HTP_STATUS_OK);
+    bool ok = status == want_status && cbad == 0 && nonfinite == 0 && qleft == 0;
 
     // pack dX rows, compare with an earlier run, keep, dump for the checker
     uint32_t * packed = (uint32_t *) malloc((size_t) M * N * 4);
@@ -551,10 +575,10 @@ static void run_op_case(const struct op_case * c) {
     free(packed);
 
     printf("E %-22s K %u N %u M %u thr %u S %d mc %d nc %d actthr %d vtcm %d probe %d: status %d, canary %llu, nonfinite %llu, "
-           "%.2f Mcycles%s -> %s\n",
+           "dma left %u, %.2f Mcycles%s -> %s\n",
            c->name, K, N, M, c->n_threads, (int) kp.k_split, (int) kp.m_chunk, (int) kp.n_chunk, (int) kp.n_act_threads, (int) kp.vtcm_size,
-           c->probe, status, (unsigned long long) cbad, (unsigned long long) nonfinite, (double) (c1 - c0) / 1e6, same,
-           ok ? "ok" : "FAIL");
+           c->probe, status, (unsigned long long) cbad, (unsigned long long) nonfinite, (unsigned) qleft,
+           (double) (c1 - c0) / 1e6, same, ok ? "ok" : "FAIL");
     fflush(stdout);
     g_fail += !ok;
     afree_to(mark);
@@ -766,6 +790,10 @@ int main(int argc, char ** argv) {
         { "z_badsplit",   4096, 2560,  33, 0,  0, 0,    0, 0,   0, 2, NULL,          4 },
         { "z_badfastdiv", 4096, 2560,  33, 0,  0, 0,    0, 0,   0, 2, NULL,          5 },
         { "z_vtcmalign",  4096, 2560,  33, 0,  0, 0,    0, 0,   0, 2, NULL,          6 },
+        { "z_probe4",     4096, 2560,  33, 0,  0, 0,    0, 4,   0, 1, NULL,          0 },
+        { "z2_probe4",    4096, 2560,  33, 0,  0, 0,    0, 4,   0, 2, NULL,          0 },
+        { "z_m33_stale",  4096, 2560,  33, 0,  0, 0,    0, 0,   0, 1, "z_m33",       7 },
+        { "z_m33_stale_t1", 4096, 2560, 33, 0, 0, 1,    0, 0,   0, 1, "z_m33",       7 },
     };
     static const struct op_case full[] = {
         { "qkv_m33",      8192, 2560,  33, 0,  0, 0,    0, 0,   0, 0, NULL,          0 },

@@ -11,11 +11,14 @@
 //   F. K-split saturation flags on the Q8_0 path (W = 1.0 from q = 1, d = 1.0): exact values, as the F16 harness
 //   E. the whole op on real shapes (attention k/v, o, q; MLP gate/up, down): canaries around dX, no non-finite outputs,
 //      bit-identity across thread counts, N chunkings, M blocks, padded strides and repeats at the same K split, and with
-//      the prototype of formulation (b) (q8proto_out_prod, same plan); probe modes and rejected kernel params or tensor
-//      descriptors (bad magic, plan mismatch, small VTCM, bad split, fastdiv skew, unaligned VTCM, no REPACK flag,
-//      kernel/weight type mismatch, F16 row stride, bad N chunk, short W) leave dX untouched; outputs go to
-//      out-<case>.bin and cases.txt for the native checker (check.c: fp64 reference on the exact q * d, NMSE gate 1e-6,
-//      worst token row 1e-5, zero rows exact)
+//      the prototype of formulation (b) (q8proto_out_prod, same plan); probe modes (incl. 4, the activation path only)
+//      and rejected kernel params or tensor descriptors (bad magic, plan mismatch, small VTCM, bad split, fastdiv skew,
+//      unaligned VTCM, no REPACK flag, kernel/weight type mismatch, F16 row stride, bad N chunk, short W) leave dX
+//      untouched; stale DMA descriptors left in the queues before the call are flushed and the output is unchanged;
+//      edge shapes (the review's cases): an odd number of in tiles (N = 2592, 81 tiles), M blocks with a K split, S = 8,
+//      K = 32, and N = 6176 (193 tiles: three full 64-descriptor chunks and one of 1); outputs go to out-<case>.bin and
+//      cases.txt for the native checker (check.c: fp64 reference on the exact q * d, NMSE gate 1e-6, worst token row
+//      1e-5, zero rows exact)
 // The simulator runs worker-pool tasks and HMX jobs one after the other (stubs below): it checks values, thread splits and
 // chunkings, not concurrency (the device test's GGML_HEXAGON_NHVX hash comparison does that).
 // usage (in the VM, see run_q8op.sh): hexagon-sim -mv81nb_1 q8op -- <quick|full> <n_threads>
@@ -498,7 +501,20 @@ enum {
     C_NCHUNK,      // 10 N chunk not a multiple of 32
     C_NCWIDE,      // 11 N chunk of 65 tiles
     C_WSHORT,      // 12 W descriptor size smaller than its tiles
+    C_STALE,       // 13 not a rejection: descriptors left in DMA queues 0 and 1 before the call (flushed by the op)
 };
+
+// C_STALE: one 2D descriptor (4 rows of 128 B, DDR -> the last 4 KB of VTCM) in each of the queues 0 and 1 (those the
+// op uses), as an earlier op could have left them; the op must drain them before its first pop
+static void push_stale(uint32_t nthr) {
+    static uint8_t src[512] __attribute__((aligned(128)));
+    for (uint32_t q = 0; q < 2 && q < nthr; q++) {
+        uint8_t * dst = g_vtcm + g_vtcm_total - 4096 + q * 1024;
+        if (!dma_queue_push(g_dmaq[q], dma_make_data(dst, src), 128, 128, 128, 4)) {
+            printf("  stale push failed\n");
+        }
+    }
+}
 
 struct op_case {
     const char * name;
@@ -514,7 +530,7 @@ struct op_case {
     int          corrupt;        // enum above
 };
 
-#define MAX_KEEP 48
+#define MAX_KEEP 96
 static const char * keep_name[MAX_KEEP];
 static uint32_t *   keep_out[MAX_KEEP];
 static size_t       keep_n[MAX_KEEP];
@@ -578,8 +594,10 @@ static void run_case(const struct op_case * c, uint32_t nthr_default) {
         case C_NCHUNK:    kpc.n_chunk = 48; break;
         case C_NCWIDE:    kpc.n_chunk = 65 * 32; break;
         case C_WSHORT:    t0.size -= 1088; break;
+        case C_STALE:     push_stale(nthr); break;
         default: break;
     }
+    const bool rejected = c->corrupt != 0 && c->corrupt != C_STALE;
 
     const uint64_t c0 = cycles();
     int            status;
@@ -594,7 +612,7 @@ static void run_case(const struct op_case * c, uint32_t nthr_default) {
     const uint64_t c1 = cycles();
 
     // canaries: guard rows, row padding; with a probe or a rejected op the whole of dX must be untouched
-    const bool untouched = c->probe != 0 || c->corrupt != 0;
+    const bool untouched = c->probe != 0 || rejected;
     uint64_t   cbad = 0, nonfinite = 0;
     for (size_t r = 0; r < rows_alloc; r++) {
         for (uint32_t j = 0; j < dst_stride; j++) {
@@ -609,8 +627,13 @@ static void run_case(const struct op_case * c, uint32_t nthr_default) {
         }
     }
     const int want_status = c->corrupt == C_VTCM ? HTP_STATUS_VTCM_TOO_SMALL
-                                                 : (c->corrupt ? HTP_STATUS_INVAL_PARAMS : HTP_STATUS_OK);
-    bool ok = status == want_status && cbad == 0 && nonfinite == 0;
+                                                 : (rejected ? HTP_STATUS_INVAL_PARAMS : HTP_STATUS_OK);
+    // every DMA queue the op used must be empty after it (C_STALE: including the leftovers)
+    uint32_t qleft = 0;
+    for (uint32_t q = 0; q < nthr; q++) {
+        qleft += dma_queue_depth(g_dmaq[q]);
+    }
+    bool ok = status == want_status && cbad == 0 && nonfinite == 0 && qleft == 0;
 
     uint32_t * packed = (uint32_t *) malloc((size_t) M * N * 4);
     for (uint32_t t = 0; t < M; t++) {
@@ -657,10 +680,10 @@ static void run_case(const struct op_case * c, uint32_t nthr_default) {
     }
     free(packed);
     printf("E %-20s %s K %5u N %5u M %4u thr %u S %d mc %4d nc %4d actthr %d vtcm %d probe %d corrupt %d: status %d, "
-           "canary %llu, nonfinite %llu, %.1f Mpcycles (functional)%s -> %s\n",
+           "canary %llu, nonfinite %llu, dma left %u, %.1f Mpcycles (functional)%s -> %s\n",
            c->name, c->proto ? "proto-b" : "op     ", K, N, M, nthr, (int) kp.k_split, (int) kp.m_chunk, (int) kp.n_chunk,
            (int) kp.n_act_threads, (int) kp.vtcm_size, c->probe, c->corrupt, status, (unsigned long long) cbad,
-           (unsigned long long) nonfinite, (double) (c1 - c0) / 1e6, same, ok ? "ok" : "FAIL");
+           (unsigned long long) nonfinite, (unsigned) qleft, (double) (c1 - c0) / 1e6, same, ok ? "ok" : "FAIL");
     fflush(stdout);
     g_fail += !ok;
     afree_to(mark);
@@ -710,6 +733,8 @@ int main(int argc, char ** argv) {
             test_dequant("down", 2560, 9216, 0x104, nthr);
         }
         test_onehot(1024, 2560, nthr);
+        test_onehot(256, 2592, nthr);  // 81 in tiles (N % 64 == 32)
+        test_onehot(128, 6176, nthr);  // 193 in tiles: nc 2048 gives chunks of 64, 64, 64 and 1 tiles
         test_flags(nthr);
         test_flags(1);
     }
@@ -756,6 +781,35 @@ int main(int argc, char ** argv) {
         { "kv_nchunk48",    1024, 2560,  33, 0,  0, 0,    0, 0,    0, 0, 0, NULL,           C_NCHUNK },
         { "kv_ncwide",      1024, 2560,  33, 0,  0, 0,    0, 0,    0, 0, 0, NULL,           C_NCWIDE },
         { "kv_wshort",      1024, 2560,  33, 0,  0, 0,    0, 0,    0, 0, 0, NULL,           C_WSHORT },
+        { "kv_probe4",      1024, 2560,  33, 0,  0, 0,    0, 4,    0, 1, 0, NULL,           0 },
+        { "kv2_probe4",     1024, 2560,  33, 0,  0, 0,    0, 4,    0, 2, 0, NULL,           0 },
+        { "kv_m33_stale",   1024, 2560,  33, 0,  0, 0,    0, 0,    0, 1, 0, "kv_m33",       C_STALE },
+        { "kv_m33_stale_t1",1024, 2560,  33, 0,  0, 1,    0, 0,    0, 1, 0, "kv_m33",       C_STALE },
+    };
+    // edge shapes (both modes; the N4 review's cases): odd in-tile count N = 2592 (81 tiles) with S = 1 and 2, narrow
+    // and wide chunks, padding and the prototype; M blocks with a K split; K = 32; S = 8; N = 6176 (193 tiles: three
+    // 64-descriptor chunks and one of 1, nc 2048 forced)
+    static const struct op_case edge[] = {
+        { "odd_m45",         256, 2592,  45, 0,  0, 0,    0, 0,    0, 1, 0, NULL,           0 },
+        { "odd_m45_t3",      256, 2592,  45, 0,  0, 3,    0, 0,    0, 1, 0, "odd_m45",      0 },
+        { "odd_m45_nc96",    256, 2592,  45, 0,  0, 0,    0, 0,   96, 1, 0, "odd_m45",      0 },
+        { "odd_m45_nc160",   256, 2592,  45, 0,  0, 3,    0, 0,  160, 1, 0, "odd_m45",      0 },
+        { "odd_m45_pad",     256, 2592,  45, 32, 32, 0,   0, 0,    0, 1, 0, "odd_m45",      0 },
+        { "odd_m45_proto",   256, 2592,  45, 0,  0, 0,    0, 0,    0, 1, 1, "odd_m45",      0 },
+        { "odd2_m100",       256, 2592, 100, 0,  0, 0,    0, 0,    0, 2, 0, NULL,           0 },
+        { "odd2_m100_blk",   256, 2592, 100, 0,  0, 3,  200, 0,  160, 2, 0, "odd2_m100",    0 },
+        { "odd2_m100_blk8",  256, 2592, 100, 0,  0, 0,  200, 0,  160, 2, 0, "odd2_m100",    0 },
+        { "k32_m7",           32, 2592,   7, 0,  0, 0,    0, 0,    0, 1, 0, NULL,           0 },
+        { "k32_m7_nc32",      32, 2592,   7, 0,  0, 0,    0, 0,   32, 1, 0, "k32_m7",       0 },
+        { "s8_m33",         1024, 2592,  33, 0,  0, 0,    0, 0,    0, 8, 0, NULL,           0 },
+        { "s8_m33_t3",      1024, 2592,  33, 0,  0, 3,    0, 0,  288, 8, 0, "s8_m33",       0 },
+        { "wide_m40",         64, 6176,  40, 0,  0, 0,    0, 0, 2048, 1, 0, NULL,           0 },
+        { "wide_m40_t3",      64, 6176,  40, 0,  0, 3,    0, 0, 2048, 1, 0, "wide_m40",     0 },
+        { "wide_m40_def",     64, 6176,  40, 0,  0, 0,    0, 0,    0, 1, 0, "wide_m40",     0 },
+        { "wide2_m40",        64, 6176,  40, 0,  0, 0,    0, 0, 2048, 2, 0, NULL,           0 },
+        { "kv2_m100",       1024, 2560, 100, 0,  0, 0,    0, 0,    0, 2, 0, NULL,           0 },
+        { "kv2_m100_blk",   1024, 2560, 100, 0,  0, 3,  440, 0,   96, 2, 0, "kv2_m100",     0 },
+        { "kv2_m100_blk8",  1024, 2560, 100, 0,  0, 0,  440, 0,   96, 2, 0, "kv2_m100",     0 },
     };
     static const struct op_case fullc[] = {
         { "q_m64",          8192, 2560,  64, 0,  0, 0,    0, 0,    0, 0, 0, NULL,           0 },
@@ -770,6 +824,9 @@ int main(int argc, char ** argv) {
     };
     for (size_t i = 0; i < (one ? 1 : sizeof(quick) / sizeof(quick[0])); i++) {
         run_case(&quick[i], nthr);
+    }
+    for (size_t i = 0; !one && i < sizeof(edge) / sizeof(edge[0]); i++) {
+        run_case(&edge[i], nthr);
     }
     if (full) {
         for (size_t i = 0; i < sizeof(fullc) / sizeof(fullc[0]); i++) {
