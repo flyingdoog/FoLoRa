@@ -6301,11 +6301,12 @@ static int ggml_hexagon_out_prod_check_memory(const struct ggml_tensor * dst, bo
 
 // Q8_0 W must be in Tandem's repacked tile layout (htp/outprod-ops.h), which the DSP reads tile by tile. Only the
 // Hexagon device buffer's set_tensor repacks (and flags) a tensor. The Hexagon HOST buffer type shares init_tensor, so a
-// tensor marked for repacking gets GGML_HEXAGON_TENSOR_REPACK there too, but its set_tensor is a plain memcpy; and a view
-// has its own extra while its bytes are the parent's at view_offs, never repacked for the view. So:
-//   a view, a tensor with data but no buffer, or a tensor in any buffer other than a Hexagon device buffer (HOST, CPU or
-//   another backend's: its extra is not read): rejected, at supports_op already (the scheduler then keeps the node off
-//   this backend instead of failing the graph)
+// tensor marked for repacking gets GGML_HEXAGON_TENSOR_REPACK there too, but its set_tensor is a plain memcpy; a view
+// has its own extra while its bytes are the parent's at view_offs, never repacked for the view; and a tensor computed in
+// the graph (op != NONE) is written by its op in ggml's block layout. So:
+//   a view, a computed tensor, a tensor with data but no buffer, or a tensor in any buffer other than a Hexagon device
+//   buffer (HOST, CPU or another backend's: its extra is not read): rejected, at supports_op already (the scheduler then
+//   keeps the node off this backend instead of failing the graph)
 //   in a device buffer, the extra carries GGML_HEXAGON_TENSOR_REPACK: accepted
 //   check_data (graph time): nothing else
 //   otherwise (supports_op): W not allocated yet (no buffer, no data: ggml_hexagon_supported_out_prod marks it for
@@ -6315,7 +6316,7 @@ static int ggml_hexagon_out_prod_check_q8_layout(const struct ggml_tensor * w, b
     if (w->type != GGML_TYPE_Q8_0) {
         return HTP_OUTPROD_OK;
     }
-    if (w->view_src) {
+    if (w->view_src || w->op != GGML_OP_NONE) {
         return HTP_OUTPROD_REJ_W_REPACK;
     }
     if (!w->buffer) {
@@ -6412,10 +6413,11 @@ static bool ggml_hexagon_supported_out_prod(const struct ggml_hexagon_session * 
         HEX_VERBOSE("ggml-hex: %s supported OUT_PROD: no (%s)\n", sess->c_name(), htp_outprod_reject_str(r));
         return false;
     }
-    // a Q8_0 W not allocated yet (no buffer, no data, not a view): have init_tensor flag it for the repacked tile layout
-    // (as MUL_MAT does for its src0); the graph-time check then also requires the device buffer, whose set_tensor repacks
+    // a Q8_0 W not allocated yet (no buffer, no data, a leaf, not a view): have init_tensor flag it for the repacked tile
+    // layout (as MUL_MAT does for its src0); the graph-time check then also requires the device buffer, whose set_tensor
+    // repacks
     const struct ggml_tensor * w = op->src[0];
-    if (w->type == GGML_TYPE_Q8_0 && !w->buffer && !w->data && !w->view_src) {
+    if (w->type == GGML_TYPE_Q8_0 && !w->buffer && !w->data && !w->view_src && w->op == GGML_OP_NONE) {
         sess->needs_repack.insert(w);
     }
     return true;

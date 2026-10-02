@@ -19,8 +19,8 @@
 // --negative: per shape, graphs the backend must reject without crashing or poisoning the session (transposed view
 //   without view_init, dX overlapping dY, dX in a WEIGHTS-usage buffer; Q8_0: W not in the repacked tile layout: uploaded
 //   to a plain buffer, uploaded to the device's HOST buffer type with WEIGHTS usage (llama.cpp's CPU-side weights; that
-//   buffer's upload does not repack), or a view of W; these three must be rejected at supports_op already), each
-//   followed by the normal call, which must still give the same bits.
+//   buffer's upload does not repack), a view of W, or a W computed in the graph (plan and supports_op only); these four
+//   must be rejected at supports_op already), each followed by the normal call, which must still give the same bits.
 // --onehot (instead of the timed runs): dY rows one-hot at out indices o_t (tile edges and random), so dX row t is the
 //   backend's fp16 view of W row o_t; it must equal, bit for bit (value; +0 == -0), what the forward MUL_MAT returns
 //   for the same W buffer with one-hot activations (y[j][o] = W[o][i0 + j], all in columns in blocks of 256). For Q8_0
@@ -346,7 +346,9 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_tensor * dx_w  = ggml_out_prod(ctx, W, dyt);        // in a WEIGHTS-usage buffer
     // Q8_0, W not in the repacked tiles the op reads: a copy of W uploaded to a plain buffer (no WEIGHTS usage, never
     // seen by supports_op before its allocation); a copy in the device's HOST buffer type with WEIGHTS usage (where
-    // llama.cpp puts CPU-side weights; that buffer's upload is a memcpy: plain ggml blocks); a view of W (its own extra)
+    // llama.cpp puts CPU-side weights; that buffer's upload is a memcpy: plain ggml blocks); a view of W (its own extra);
+    // a W computed in the graph (ggml_dup of the plain copy: written by its op in block layout; plan and supports_op
+    // only, the DUP is not run)
     const bool    q8    = W->type == GGML_TYPE_Q8_0;
     ggml_backend_buffer_type_t hbt = q8 ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(be)) : nullptr;
     ggml_tensor * Wp    = q8 ? ggml_new_tensor_2d(ctx, W->type, in, out) : nullptr;
@@ -355,16 +357,21 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
     ggml_tensor * dx_h  = hbt ? ggml_out_prod(ctx, Wh, dyt) : nullptr;
     ggml_tensor * Wv    = q8 ? ggml_view_2d(ctx, W, in, out, W->nb[1], 0) : nullptr;
     ggml_tensor * dx_v  = q8 ? ggml_out_prod(ctx, Wv, dyt) : nullptr;
+    ggml_tensor * Wd    = q8 ? ggml_dup(ctx, Wp) : nullptr;
+    ggml_tensor * dx_d  = q8 ? ggml_out_prod(ctx, Wd, dyt) : nullptr;
     const size_t align = 256;
     const size_t dy_bytes = ggml_nbytes(dy), dx_bytes = ggml_nbytes(dx);
     const size_t dx_al  = (dx_bytes + align - 1) / align * align;
+    const size_t w_al   = (ggml_nbytes(W) + align - 1) / align * align;
     const size_t off_dx = (dy_bytes + align - 1) / align * align;
     const size_t off_du = off_dx + dx_al;
-    const size_t off_dp = off_du + dx_al;  // Q8_0: dx_p, dx_h, dx_v, then Wp
+    const size_t off_dp = off_du + dx_al;  // Q8_0: dx_p, dx_h, dx_v, dx_d, then Wp and Wd
     const size_t off_dh = off_dp + dx_al;
     const size_t off_dv = off_dh + dx_al;
-    const size_t off_wp = off_dv + dx_al;
-    const size_t total  = q8 ? off_wp + ggml_nbytes(W) + align : off_du + dx_bytes + align;
+    const size_t off_dd = off_dv + dx_al;
+    const size_t off_wp = off_dd + dx_al;
+    const size_t off_wd = off_wp + w_al;
+    const size_t total  = q8 ? off_wd + w_al + align : off_du + dx_bytes + align;
     ggml_backend_buffer_t abuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), total);
     ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(be), dx_bytes + align);
     ggml_backend_buffer_t hbuf = hbt ? ggml_backend_buft_alloc_buffer(hbt, ggml_nbytes(W) + align) : nullptr;
@@ -399,6 +406,8 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
         }
         ggml_backend_view_init(Wv);
         ggml_backend_tensor_alloc(abuf, dx_v, abase + off_dv);
+        ggml_backend_tensor_alloc(abuf, Wd, abase + off_wd);
+        ggml_backend_tensor_alloc(abuf, dx_d, abase + off_dd);
     }
     ggml_backend_tensor_set(dy, hdy.data(), 0, dy_bytes);
 
@@ -433,14 +442,16 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
         ggml_tensor * t;
         int           want;     // expected reject code from the host's plan query
         bool          sup_off;  // supports_op must say no as well (otherwise reported only: it cannot see an unbound view)
+        bool          run;      // also run the graph (it must fail)
     };
     const neg_case cases[] = {
-        {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND, false},
-        {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP, false},
-        {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF, false},
-        {"q8_w_not_repacked", dx_p, HTP_OUTPROD_REJ_W_REPACK, true},
-        {"q8_w_host_buffer", dx_h, HTP_OUTPROD_REJ_W_REPACK, true},
-        {"q8_w_view", dx_v, HTP_OUTPROD_REJ_W_REPACK, true},
+        {"unbound_view", dx_u, HTP_OUTPROD_REJ_UNBOUND, false, true},
+        {"dx_overlaps_dy", dx_o, HTP_OUTPROD_REJ_OVERLAP, false, true},
+        {"dx_weights_buffer", dx_w, HTP_OUTPROD_REJ_WEIGHT_BUF, false, true},
+        {"q8_w_not_repacked", dx_p, HTP_OUTPROD_REJ_W_REPACK, true, true},
+        {"q8_w_host_buffer", dx_h, HTP_OUTPROD_REJ_W_REPACK, true, true},
+        {"q8_w_view", dx_v, HTP_OUTPROD_REJ_W_REPACK, true, true},
+        {"q8_w_computed", dx_d, HTP_OUTPROD_REJ_W_REPACK, true, false},
     };
     for (const neg_case & c : cases) {
         if (!c.t) {
@@ -448,15 +459,15 @@ static int run_negative(ggml_backend_t be, out_prod_plan_fn_t plan_fn, const sha
         }
         const plan_info   p   = query_plan(plan_fn, be, c.t, true, in, out, M);
         const bool        sup = ggml_backend_supports_op(be, c.t);
-        const ggml_status s   = ggml_backend_graph_compute(be, graph_of(c.t));
+        const ggml_status s   = c.run ? ggml_backend_graph_compute(be, graph_of(c.t)) : GGML_STATUS_FAILED;
         bool ok = p.reject == c.want && s != GGML_STATUS_SUCCESS && !(c.sup_off && sup);
         const bool again = normal_again();
         ok = ok && again;
         n_fail += !ok;
         printf("{\"negative\": true, \"shape\": \"%s\", \"m\": %d, \"case\": \"%s\", \"plan\": \"%s\", "
                "\"supports_op\": %s, \"compute\": \"%s\", \"normal_after\": %s, \"pass\": %s}\n",
-               sh.name, M, c.name, htp_outprod_reject_str(p.reject), sup ? "true" : "false", status_str(s),
-               again ? "true" : "false", ok ? "true" : "false");
+               sh.name, M, c.name, htp_outprod_reject_str(p.reject), sup ? "true" : "false",
+               c.run ? status_str(s) : "not run", again ? "true" : "false", ok ? "true" : "false");
         fflush(stdout);
     }
 
