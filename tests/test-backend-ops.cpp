@@ -5431,6 +5431,122 @@ struct test_out_prod : public test_case {
     }
 };
 
+// GGML_OP_OUT_PROD as ggml's MUL_MAT backward builds it for a frozen weight (LoRA training input gradient):
+//   dX = ggml_out_prod(W, ggml_transpose(dY))     dX[t][i] = sum_o dY[t][o] * W[o][i]
+// W [in, out] is created in the weight context (a WEIGHTS-usage buffer: on Hexagon the same memory path as the
+// training server's weights, incl. the v81 extended mapping). dY [out, M] F32 holds gradients as the client sends them:
+// per element a random sign and a log-uniform magnitude over 22 binades, each row scaled to a maximum of about 2^12;
+// rows t % 13 == 12 are all zero. Gate: NMSE <= 1e-6 over the whole output and for every token row separately.
+struct test_out_prod_dx : public test_case {
+    const ggml_type type_w;
+    const int64_t   in;   // W ne[0], dX ne[0]
+    const int64_t   out;  // W ne[1], contraction
+    const int64_t   m;    // tokens
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_w, in, out, m);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    bool use_weight_context() override {
+        return true;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * (uint64_t) in * out * m;
+    }
+
+    // worst of the global NMSE and the per-token-row NMSEs (rows of dX: in floats each); a row that is zero in the
+    // tested backend counts 0 if the reference row is zero too, 1 otherwise
+    double err(const float * a, const float * b, size_t n) override {
+        auto row_nmse = [](const float * x, const float * y, size_t len) {
+            double num = 0.0, den = 0.0, ref = 0.0;
+            for (size_t i = 0; i < len; i++) {
+                num += ((double) x[i] - y[i]) * ((double) x[i] - y[i]);
+                den += (double) x[i] * x[i];
+                ref += (double) y[i] * y[i];
+            }
+            if (den == 0.0) {
+                return ref == 0.0 ? 0.0 : 1.0;
+            }
+            return num / den;
+        };
+        double worst = row_nmse(a, b, n);
+        if (n == (size_t) (in * m)) {
+            for (int64_t t = 0; t < m; t++) {
+                worst = std::max(worst, row_nmse(a + t * in, b + t * in, (size_t) in));
+            }
+        }
+        return worst;
+    }
+
+    test_out_prod_dx(ggml_type type_w = GGML_TYPE_F16, int64_t in = 2560, int64_t out = 4096, int64_t m = 33)
+        : type_w(type_w), in(in), out(out), m(m) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights ? ctx_weights : ctx, type_w, in, out);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * dy = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out, m);
+        ggml_set_name(dy, "dy");
+
+        ggml_tensor * dyt = ggml_transpose(ctx, dy);
+        ggml_set_name(dyt, "dy_t");
+
+        ggml_tensor * dx = ggml_out_prod(ctx, w, dyt);
+        ggml_set_name(dx, "dx");
+
+        return dx;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            std::mt19937 rng((uint32_t) (in * 1000003 + out * 1009 + m) ^ (name == "w" ? 0x5717u : 0xd1d1u));
+            std::uniform_real_distribution<float> u(0.0f, 1.0f);
+            if (name == "w") {
+                // frozen weight: random sign, log-uniform magnitude in [2^-10, 2^-4) (rms about 0.02)
+                std::vector<float> data(ggml_nelements(t));
+                for (float & v : data) {
+                    const float mag = std::exp2(-10.0f + 6.0f * u(rng));
+                    v = u(rng) < 0.5f ? -mag : mag;
+                }
+                if (t->type == GGML_TYPE_F32) {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                } else if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(data.size());
+                    ggml_fp32_to_fp16_row(data.data(), h.data(), (int64_t) data.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+                } else {
+                    std::vector<uint8_t> q(ggml_nbytes(t));
+                    ggml_quantize_chunk(t->type, data.data(), q.data(), 0, out, in, nullptr);
+                    ggml_backend_tensor_set(t, q.data(), 0, q.size());
+                }
+            } else if (name == "dy") {
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t r = 0; r < m; r++) {
+                    for (int64_t o = 0; o < out; o++) {
+                        const float mag = std::exp2(12.0f - 22.0f * u(rng));
+                        const float v   = u(rng) < 0.5f ? -mag : mag;
+                        data[r * out + o] = (r % 13 == 12) ? 0.0f : v;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (t->view_src == nullptr && !ggml_is_empty(t)) {
+                init_tensor_uniform(t);  // sentinels, the output
+            }
+        }
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -10428,6 +10544,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
 
+    // frozen-weight input gradient dX = out_prod(W, transpose(dY)) at the Qwen3.5-4B shapes (nputrain, LoRA training).
+    // F16: Gated DeltaNet projections (in, out): in_proj_qkv (2560, 8192), in_proj_z (2560, 4096), out_proj (4096, 2560),
+    // in_proj_a/b (2560, 32). Q8_0: attention and MLP (supported on Hexagon from milestone N4; until then reported as
+    // not supported). Token counts include non-multiples of 32 (real sample lengths) and the one-row case.
+    for (int64_t m : {1, 7, 32, 33, 64, 429, 744, 840, 1104, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
+    }
+    for (int64_t m : {1, 33, 429, 840, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 8192, m));
+    }
+    for (int64_t m : {1, 33, 840}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 32, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 2560, 9216, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_Q8_0, 9216, 2560, m));
+    }
+    // the same shape through the generic test (W in a plain buffer, uniform data, NMSE 5e-4), and near misses that
+    // must stay unsupported on backends that only take the backward shape: in % 64 != 0, out % 32 != 0, F32 or F16 b,
+    // F32 a, batched
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2592, 33, 4096, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4112, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F16, 2560, 33, 4096, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {2, 1}, {1, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 2560, 33, 4096, {1, 1}, {1, 1}, false));
+
     // add_id
     for (ggml_type type_a : {GGML_TYPE_F32}) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {
@@ -11258,6 +11401,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // frozen-weight input gradient dX = out_prod(W, transpose(dY)), Qwen3.5-4B GDN F16 shapes (nputrain)
+    for (int64_t m : {429, 840, 2048}) {
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 8192, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 4096, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 4096, 2560, m));
+        test_cases.emplace_back(new test_out_prod_dx(GGML_TYPE_F16, 2560, 32, m));
+    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
