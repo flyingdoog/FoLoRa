@@ -41,17 +41,6 @@ One optimizer step of Qwen3.5-4B with LoRA rank 16 on every projection, 8 record
 threads. Offloading the frozen-weight products to the NPU makes a step 4.0× faster than the best CPU-only code (5.8×
 faster than PyTorch on the CPU), at less than a third of the energy per token.
 
-![LaMP-2 dev accuracy. Qwen3.5-2B: base 31.8%, MeZO 37.9%, FoLoRa 59.0%, GPU 59.0 and 58.0%. Qwen3-4B: 36.9, 37.0, 57.5, 58.2, 57.7%. Llama-3.2-3B: 32.2, 34.8, 61.1, 61.3, 61.1%](docs/folora/lamp2-accuracy.svg)
-
-Adapters trained on the phone are as accurate as the same recipe trained on a GPU with two dropout seeds, on a hybrid
-(Qwen3.5) and two dense models. Zeroth-order training (MeZO, the best adapter of a learning-rate and step sweep) gains at
-most 6 points over the base model, against 21–29 points for backpropagation.
-
-![Training loss per step of LaMP-3 on Qwen3.5-4B, moving mean of 15 steps: the two phones and the two GPU seeds follow the same curve](docs/folora/loss-lamp3.svg)
-
-Per-step training loss over one epoch of LaMP-3 (Qwen3.5-4B, 1.2M tokens): on both phones it stays as close to the GPU
-runs as the two GPU seeds are to each other. The logs are in [`tools/folora/reference/`](tools/folora/reference/).
-
 | | |
 |---|---|
 | **Time** | One night of nightly personalization (882 records × 2 epochs, 1,483,048 tokens, 222 steps): 7.82 h on a OnePlus 13T (Snapdragon 8 Elite, Hexagon v79), 8.57 h on a OnePlus 15 (Snapdragon 8 Elite Gen 5, Hexagon v81), about 70 h on the phone's CPU with PyTorch |
