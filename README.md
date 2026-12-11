@@ -1,127 +1,135 @@
-# Tandem: serving hybrid linear-attention GUI agents on mobile NPUs
+# FoLoRa: first-order LoRA training with phone NPUs
 
+[![arXiv](https://img.shields.io/badge/arXiv-2610.24816-b31b1b)](https://arxiv.org/abs/2610.24816)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Based on llama.cpp b11200](https://img.shields.io/badge/based%20on-llama.cpp%20b11200-informational)](https://github.com/ggml-org/llama.cpp)
+[![Based on Tandem](https://img.shields.io/badge/based%20on-Tandem-informational)](https://github.com/flyingdoog/tandem)
 
-Tandem serves hybrid linear-attention models, such as Qwen3.5 with its Gated DeltaNet layers, as the policy of a GUI
-agent on the Hexagon NPU of Snapdragon phones. It is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and a
-**drop-in replacement for `llama-server`**: the HTTP API is unchanged, so an agent switches to Tandem by starting a
-different binary.
+FoLoRa trains LoRA adapters for LLMs with ordinary backpropagation on a phone, using the Hexagon NPU of Snapdragon
+phones. The NPU runs the three products with the frozen weights: the forward pass, the activation recomputation and the
+input gradient. The CPU keeps the training graph, the adapters and the optimizer. It is a fork of
+[Tandem](https://github.com/flyingdoog/tandem), our llama.cpp fork for serving on mobile NPUs, with an input-gradient
+kernel added to the Hexagon backend and the training runtime in [`tools/folora/`](tools/folora/).
 
-On a Snapdragon 8 Elite phone serving the fine-tuned Qwen3.5-4B policy of a deployed GUI agent, compared with
-llama.cpp's NPU backend in its fastest configuration, Tandem
+Paper: [First-Order LoRA Training with Phone NPUs](https://arxiv.org/abs/2610.24816) (arXiv 2610.24816).
 
-- serves text steps with **24% lower latency** (1.49 s against 1.97 s per step) and screenshot steps with **16% lower
-  latency** (4.87 s against 5.80 s),
-- uses **26% less energy** per step,
-- cuts the standby power of a phone with the model loaded **3.4×**, to the level of a phone without a model server,
-- and is **3.3–14× faster** than llama.cpp and MNN on the phone's GPU and CPU.
+The workload is nightly personalization: the labels a phone agent collects during the day become one LoRA update of its
+on-device model overnight. For Qwen3.5-4B (hybrid Gated DeltaNet and attention), LoRA rank 16 on every projection, with
+the loss on the answers only, one night of 1.48M tokens takes
 
-## Why agents need their own serving runtime
+- **7.8 hours** on a OnePlus 13T (Snapdragon 8 Elite), where the phone's CPU would need about **70 hours**,
+- **0.23 J per token**, against 0.71 J for the same step with every CPU operator fused,
+- the **same accuracy as training on a GPU**: on LaMP-2, adapters trained on the phone are within 1 point of two GPU
+  training seeds for Qwen3.5-2B, Qwen3-4B and Llama-3.2-3B,
+- **bit-identical results** when the run is interrupted and resumed, with or without NPU/CPU overlap.
 
-Engines built for chat leave three costs in every agent step of a hybrid model. Tandem treats the agent step as its unit
-of work and removes them:
+## How it works
 
-| | What goes wrong | llama.cpp on the NPU | Tandem |
-|---|---|---|---|
-| **Checkpoint gap** | The recurrent state resumes only at stored checkpoints, and a chat server stores them where a chat would continue | 539 new prompt tokens per step, where a KV cache would need 428 | **443**, with checkpoints where consecutive prompts diverge |
-| **Rollback tax** | Speculative decoding has to roll the recurrent state back, which pushes the prefill off the NPU's fast kernel | speculation makes a step **0.58 s slower** | speculation makes a step **0.30 s faster** |
-| **Residency tax** | The NPU session holds its power votes for as long as the model is loaded | 0.76 W standby with the model loaded | **0.22 W**, as little as without a model server |
+| Part | Where | What it does |
+|---|---|---|
+| Frozen-weight products on the NPU | `npu-gemm-server` (Hexagon backend) | holds the frozen projections on the NPU and serves forward (`MUL_MAT`) and input-gradient (`OUT_PROD`, dx = dy·W) products to the trainer over shared memory |
+| Input gradient without a transposed copy | `ggml-hexagon` `OUT_PROD` | reuses the resident weight tiles and the forward's dequantizer, so the backward needs no second, transposed copy of the weights; the fp16 weights it uses are bit-identical to the forward's |
+| Precision by gradient sensitivity | server | Gated DeltaNet projections in F16, attention and MLP in Q8_0 (about 4.7 GB for Qwen3.5-4B); a per-row range guard flags fp16 overflows, which the client rescales and resends |
+| Fused CPU operators | `tools/folora/cpu_ops/` | Gated DeltaNet (with a hand-written backward), the LoRA branch, the MLP and the vocabulary head as fused C++ ops |
+| NPU/CPU overlap | `tools/folora/trainer/npu_linear.py` | the adapter's CPU work runs while the NPU computes the frozen product |
+| Background training | `tools/folora/server/supervise.sh` | checkpoints every step, restarts the server and trainer after a crash, and resumes bit-for-bit, so a night can pause for the user or for heat |
 
 ## Results
 
-![Server time per agent step: Tandem 1.49 s per text step and 4.87 s per screenshot step; llama.cpp on the NPU 1.97 and 5.80 s; with speculation 2.56 and 7.60 s; MNN on the GPU 4.98 and 19.1 s; llama.cpp on the GPU 5.08 and 22.8 s; llama.cpp on the CPU 11.2 and 69.8 s](docs/tandem/step-time.svg)
+| | |
+|---|---|
+| **Time** | One night of nightly personalization (882 records × 2 epochs, 1,483,048 tokens, 222 steps): 7.82 h on a OnePlus 13T (Snapdragon 8 Elite, Hexagon v79), 8.57 h on a OnePlus 15 (Snapdragon 8 Elite Gen 5, Hexagon v81), about 70 h on the phone's CPU with PyTorch |
+| **Energy** | 0.23 J per token on the NPU path, 0.71 J with every CPU operator fused (no NPU) |
+| **Accuracy, nightly personalization** | next-day accuracy of the night's adapter: 103 of 175 trained on the phone, 108 and 102 on a GPU |
+| **Accuracy, LaMP-2** | dev accuracy, phone against two GPU seeds: Qwen3.5-2B 58.96% (GPU 58.96 / 57.95%), Qwen3-4B 57.51% (58.24 / 57.66%), Llama-3.2-3B 61.13% (61.27 / 61.13%); base models 31.8%, 36.9%, 32.2% |
+| **Phone GPU** | the open LoRA trainer for phone GPUs (QVAC Fabric, Vulkan) is 13–19× slower on the same phones, and on LaMP-2's conversations the Adreno 830 loses its Vulkan device |
+| **Forward-only training** | zeroth-order MeZO reaches 30–38% on LaMP-2, no better than the base models (32–37%), and 500 of its steps take longer on the phone than one epoch of backpropagation |
+| **Reproducibility** | all 222 per-step losses and the adapter (md5 `9be53944…`) are bit-identical across both phones, with and without overlap, and across interruptions |
 
-Server time per agent step on a OnePlus 13T (Snapdragon 8 Elite, Hexagon v79) for a fine-tuned Qwen3.5-4B with 4-bit
-weights (Q4_K_M), replaying the agent's real traffic: 61 text steps and 21 steps with a screenshot. Every engine runs in
-its fastest configuration unless marked. MNN's screenshot step is the mean of 4 of the 21 steps; llama.cpp's CPU
-screenshot step is from a separate run with speculation.
-
-- **Energy.** On battery, a text step costs 11.1 J above idle power under Tandem against 15.0 J under llama.cpp's NPU
-  backend.
-- **Standby power.** With the model loaded and the screen off, the phone draws 0.22 W under Tandem instead of 0.76 W.
-  The next request pays a few milliseconds to restore the power votes.
-- **Hybrid on par with full attention.** llama.cpp needs 38% more time per step for the hybrid Qwen3.5-4B than for a
-  full-attention model of the same size (Qwen3-VL-4B); under Tandem the two are equally fast.
-- **Same answers.** The kernels, the draft head and idle power release leave every output bit unchanged; the
-  checkpoint policy and speculation change only the floating-point rounding, which reworded at most one free-text
-  summary per trace and changed no action.
-
-![Server time per text step, llama.cpp on the NPU against Tandem: Qwen3.5-2B 0.97 and 0.77 s, Qwen3.5-4B 1.81 and 1.35 s, Qwen3.5-9B 3.04 and 2.15 s, the agent policy on the Snapdragon 8 Elite 1.97 and 1.49 s and on the Snapdragon 8 Elite Gen 5 1.69 and 1.28 s, AndroidControl 1.58 and 1.21 s](docs/tandem/text-steps.svg)
-
-The gains hold for the stock Qwen3.5 models, where they grow with the model (21–29% less time per text step), on the
-next NPU generation (OnePlus 15, Snapdragon 8 Elite Gen 5, Hexagon v81; with screenshots 3.95 s against 4.67 s per
-step, 15% less), and on the public AndroidControl benchmark (its first 300 test steps, with identical answers).
-llama.cpp runs in its fastest configuration, on the NPU without speculation.
-
-In these comparisons, Tandem runs with checkpoints at the divergence point but keeps llama.cpp's tail pass. Dropping it
-as well, as `--agent-checkpoints` does, shortens a text step by about another 0.09 s.
-
-## What Tandem changes
-
-| Mechanism | Where | What it does | Switch (default) |
-|---|---|---|---|
-| Divergence-point checkpoints | server | checkpoints the recurrent state where the prompt stops matching the previous one, so the next step resumes there | `--agent-checkpoints` (or `LLAMA_CKPT_DIVERGE=1`) |
-| No chat-only passes | server | drops the extra pass over the last 4 prompt tokens and the re-snapshot of a restored state, which only a chat's next turn uses | `--agent-checkpoints` (or `LLAMA_CKPT_TAIL=0`) |
-| Checkpoint before an image | server | a checkpoint right before the screenshot, for re-queries of the same screen | `LLAMA_CKPT_BEFORE_IMAGE=2` (off) |
-| Rollback-aware recurrent prefill | NPU | keeps the rollback snapshots of speculative decoding on the chunked matrix-unit kernel | on |
-| Column-shared verification kernel | NPU | verifies up to 4 tokens at little more than the cost of one: each weight block is unpacked once for all columns | on |
-| Trimmed draft head | model file | the MTP head drafts over 32,768 rows of the output matrix instead of the full vocabulary | `tools/tandem/make_draft_head.py` |
-| Channel-major convolution, DMA state gathers, fused SwiGLU | NPU | less data movement per prefill pass | on |
-| DDR performance vote | NPU | raises the memory controller's performance mode while requests run | `GGML_HEXAGON_PWR=1` |
-| Idle power release | NPU | relaxes the session's power votes after an idle period and restores them before the next batch | `GGML_HEXAGON_IDLE_MS=3000` |
-| Work-queue race fix, watchdog | NPU | the server runs for thousands of requests; an NPU that stops answering becomes a restartable crash | on, `GGML_HEXAGON_WATCHDOG=60` |
-
-The NPU paths can be switched off for comparison with `GGML_HEXAGON_TANDEM_OFF`, a bitmask: 1 verification kernel,
-2 rollback-aware prefill, 4 and 8 conv-state gathers, 16 fused SwiGLU. With all of Tandem's switches off, the build runs
-llama.cpp's stock policy and kernels.
+Every whole-night run used a clip-on fan and a charger. Without a fan, the phone reaches thermal throttling within
+about 18 minutes at full load; a thermostat that pauses training keeps 57% of the fan-cooled speed.
 
 ## Quick start
 
-**Requirements.** A phone with a Snapdragon 8 Elite (Hexagon v79) or Snapdragon 8 Elite Gen 5 (Hexagon v81); Tandem
-was tested on a OnePlus 13T and a OnePlus 15, and root access is not needed. The build also produces libraries for v73
-and v75, which were not tested. A Qwen3.5 model with its multi-token prediction (MTP) layer, and optionally its vision
-tower (`mmproj`); tested: Qwen3.5 2B, 4B and 9B. On other hybrid models (tested: LFM2, Granite 4.0-H) the checkpoint
-policy and idle power release apply, while the Gated DeltaNet kernels and the MTP mechanisms do not.
+The steps below train Qwen3.5-4B on LaMP-3, a public personalization task, as in the reference runs in
+[`tools/folora/reference/`](tools/folora/reference/) (about 1.2M tokens, 6.5–7 hours on either phone). See
+[`tools/folora/README.md`](tools/folora/README.md) for every component.
 
-**Build** exactly like llama.cpp for Snapdragon, with the toolchain container that includes the Android NDK and the
-Hexagon SDK ([docs/backend/snapdragon](docs/backend/snapdragon/README.md)). This installs `llama-server` and its
-libraries to `/data/local/tmp/llama.cpp` on the connected phone:
+**Requirements.** A phone with a Snapdragon 8 Elite (Hexagon v79) or Snapdragon 8 Elite Gen 5 (Hexagon v81) and 16 GB of
+memory; FoLoRa was tested on a OnePlus 13T and a OnePlus 15, and root access is not needed. An x86_64 Linux host with
+the Android NDK r28b and the Hexagon SDK 6.6.0.0 (Qualcomm's developer site), and an aarch64 cross g++-12 for the CPU
+operators. Tested models: Qwen3.5 0.8B, 2B and 4B, Qwen3-4B, Llama-3.2-3B-Instruct.
+
+**Build** the Hexagon libraries, the NPU skels and `npu-gemm-server` from this tree, and the fused CPU operators:
 
 ```bash
-./scripts/snapdragon/build.py --target adb --push
+export ANDROID_NDK_ROOT=/opt/android-ndk-r28b HEXAGON_SDK_ROOT=/opt/hexagon/6.6.0.0
+bash tools/folora/scripts/build_npu.sh build-folora
+bash tools/folora/cpu_ops/lib/build.sh arm          # needs torch 2.12.1 on the host for the headers
 ```
 
-**Prepare a model.** Convert the Hugging Face checkpoint with `convert_hf_to_gguf.py`, which keeps the MTP layer,
-quantize it (for example to Q4_K_M with `llama-quantize`), and add the trimmed draft head. The corpus, prompts and
-answers of your workload, chooses which tokens the head can draft; without it, the tool takes the special, byte and
-most common CJK tokens and then the lowest token ids.
+**Prepare the data.** Download LaMP (user-based split) from [lamp-benchmark.github.io](https://lamp-benchmark.github.io)
+and convert it into chat records with two retrieved profile items per question:
 
 ```bash
-python tools/tandem/make_draft_head.py model-Q4_K_M.gguf model-Q4_K_M-dh.gguf \
-    --tokenizer tokenizer.json --corpus my_prompts_and_answers.jsonl
+python tools/folora/lamp/make_lamp_tasks.py /path/to/LaMP lamp 2      # -> lamp/LaMP_{1,3,7}/train_k2.jsonl, dev_k2.jsonl
 ```
 
-**Run** on the phone, then send the agent's requests to the OpenAI-compatible endpoint (`/v1/chat/completions`) as you
-would to `llama-server`:
+**Set up the phone** (everything under `/data/local/tmp/folora`): a glibc Python environment with PyTorch, the NPU
+libraries and server, and the training code; then push the model and data:
 
 ```bash
-cd /data/local/tmp/llama.cpp
-LD_LIBRARY_PATH=$PWD/lib ./bin/llama-server -m model-Q4_K_M-dh.gguf --mmproj mmproj.gguf \
-    --device HTP0 --mmproj-device HTP0 -ngl 99 -t 4 -tb 4 \
-    --ctx-size 8192 --ctx-checkpoints 8 --cache-ram 512 --no-warmup \
-    --spec-type draft-mtp --agent-checkpoints --port 8080
+DL=/path/to/downloads NPU=build-folora bash tools/folora/scripts/phone_setup.sh all
+adb push /path/to/Qwen3.5-4B /data/local/tmp/folora/models/Qwen3.5-4B
+adb push lamp/LaMP_3 /data/local/tmp/folora/lamp/LaMP_3
+```
+
+**Train** with the phone on a charger. The run continues after adb disconnects and resumes from its last checkpoint
+when started again under the same name:
+
+```bash
+adb shell "cd /data/local/tmp/folora && nohup sh train.sh lt3 models/Qwen3.5-4B lamp/LaMP_3/train_k2.jsonl \
+    > /dev/null 2>&1 &"
+adb shell "tail -1 /data/local/tmp/folora/runs/lt3/steps.jsonl"     # progress: seconds, tokens and loss per step
+```
+
+**Compare** the per-step loss with the reference runs on both phones and the two GPU seeds, and evaluate the adapter
+(`runs/lt3/out`) on a GPU:
+
+```bash
+adb pull /data/local/tmp/folora/runs/lt3 .
+python tools/folora/lamp/lt_compare.py 3 lt3 tools/folora/reference/lt3-P1
+python tools/folora/lamp/eval_lamp_tasks.py 3 /path/to/Qwen3.5-4B lamp/LaMP_3/dev_k2.jsonl \
+    lamp/LaMP_3/dev_gold.json eval.json phone=lt3/out
 ```
 
 **Notes.**
 
-- `--agent-checkpoints` is meant for stateless clients that send the whole prompt at every step, as agents do. A chat
-  client still gets correct answers, but it resumes from an earlier checkpoint.
-- Bound the prompt cache (`--cache-ram`): llama.cpp's default of 8 GiB can exhaust a phone's memory.
-- Requests that ask for log-probabilities make the server compute full-vocabulary probabilities, which costs time on
-  every generated token without speculation.
+- Use a fast charger. A computer's USB port does not supply the ~13 W of training, and on battery with the screen off
+  the phone parks its prime cores and each step runs about 4× slower.
+- The server keeps about 4.7 GB resident for Qwen3.5-4B, and the trainer needs about 2.5 GB more; close other apps first.
+  Qwen3.5-9B does not fit in 16 GB with the trainer.
+- Losses match the reference runs bit-for-bit on the same phone generation. Between the two NPU generations they can
+  differ from an early step on (the cause is not identified), while both stay as close to the GPU references as the
+  GPU seeds are to each other.
+
+## Citation
+
+If you use FoLoRa in your research, please cite [our paper](https://arxiv.org/abs/2610.24816):
+
+```bibtex
+@misc{zheng2026firstorderloratrainingphone,
+      title={First-Order LoRA Training with Phone NPUs},
+      author={Xu Zheng and Wei Cheng and Zhuomin Chen and Dongkuan Xu and Mo Sha and Jingchao Ni and Dongsheng Luo},
+      year={2026},
+      eprint={2610.24816},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2610.24816},
+}
+```
 
 ## License
 
-MIT, like llama.cpp; Tandem's changes are released under the same license. Tandem is built on llama.cpp and its
-Hexagon backend; upstream's README is in [README-llama.cpp.md](README-llama.cpp.md).
+MIT, like llama.cpp and Tandem; FoLoRa's changes are released under the same license. FoLoRa is built on
+[Tandem](https://github.com/flyingdoog/tandem) ([README-tandem.md](README-tandem.md)) and llama.cpp
+([README-llama.cpp.md](README-llama.cpp.md)).

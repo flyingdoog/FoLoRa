@@ -153,3 +153,7 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# FoLoRa: fused CPU ops build scratch
+/tools/folora/cpu_ops/lib/obj/
+/tools/folora/cpu_ops/lib/stub/

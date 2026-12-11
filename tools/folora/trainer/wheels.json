@@ -1,0 +1,187 @@
+{
+ "numpy": [
+  "2.4.6",
+  "numpy-2.4.6-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+  15671012
+ ],
+ "huggingface-hub": [
+  "1.32.0",
+  "huggingface_hub-1.32.0-py3-none-any.whl",
+  842906
+ ],
+ "typing-extensions": [
+  "4.16.0",
+  "typing_extensions-4.16.0-py3-none-any.whl",
+  45571
+ ],
+ "tqdm": [
+  "4.70.1",
+  "tqdm-4.70.1-py3-none-any.whl",
+  80199
+ ],
+ "pyyaml": [
+  "6.0.3",
+  "pyyaml-6.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+  775116
+ ],
+ "packaging": [
+  "26.3",
+  "packaging-26.3-py3-none-any.whl",
+  129956
+ ],
+ "httpx": [
+  "0.28.1",
+  "httpx-0.28.1-py3-none-any.whl",
+  73517
+ ],
+ "idna": [
+  "3.20",
+  "idna-3.20-py3-none-any.whl",
+  69583
+ ],
+ "httpcore": [
+  "1.0.9",
+  "httpcore-1.0.9-py3-none-any.whl",
+  78784
+ ],
+ "h11": [
+  "0.16.0",
+  "h11-0.16.0-py3-none-any.whl",
+  37515
+ ],
+ "certifi": [
+  "2026.7.22",
+  "certifi-2026.7.22-py3-none-any.whl",
+  136983
+ ],
+ "anyio": [
+  "4.15.1",
+  "anyio-4.15.1-py3-none-any.whl",
+  132079
+ ],
+ "hf-xet": [
+  "1.6.0",
+  "hf_xet-1.6.0-cp38-abi3-manylinux_2_28_aarch64.whl",
+  4262538
+ ],
+ "fsspec": [
+  "2026.9.0",
+  "fsspec-2026.9.0-py3-none-any.whl",
+  221738
+ ],
+ "filelock": [
+  "4.0.8",
+  "filelock-4.0.8-py3-none-any.whl",
+  109665
+ ],
+ "click": [
+  "8.5.0",
+  "click-8.5.0-py3-none-any.whl",
+  125251
+ ],
+ "tokenizers": [
+  "0.23.2",
+  "tokenizers-0.23.2-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+  3516830
+ ],
+ "safetensors": [
+  "0.8.0",
+  "safetensors-0.8.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+  502844
+ ],
+ "accelerate": [
+  "1.15.0",
+  "accelerate-1.15.0-py3-none-any.whl",
+  394295
+ ],
+ "torch": [
+  "2.12.1",
+  "torch-2.12.1-cp312-cp312-manylinux_2_28_aarch64.whl",
+  426382721
+ ],
+ "jinja2": [
+  "3.1.6",
+  "jinja2-3.1.6-py3-none-any.whl",
+  134899
+ ],
+ "markupsafe": [
+  "3.0.3",
+  "markupsafe-3.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+  24332
+ ],
+ "networkx": [
+  "3.7",
+  "networkx-3.7-py3-none-any.whl",
+  2142205
+ ],
+ "sympy": [
+  "1.14.0",
+  "sympy-1.14.0-py3-none-any.whl",
+  6299353
+ ],
+ "mpmath": [
+  "1.3.0",
+  "mpmath-1.3.0-py3-none-any.whl",
+  536198
+ ],
+ "setuptools": [
+  "81.0.0",
+  "setuptools-81.0.0-py3-none-any.whl",
+  1062021
+ ],
+ "psutil": [
+  "7.2.2",
+  "psutil-7.2.2-cp36-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+  156997
+ ],
+ "peft": [
+  "0.21.0",
+  "peft-0.21.0-py3-none-any.whl",
+  832883
+ ],
+ "transformers": [
+  "5.17.0",
+  "transformers-5.17.0-py3-none-any.whl",
+  12295140
+ ],
+ "typer": [
+  "0.27.2",
+  "typer-0.27.2-py3-none-any.whl",
+  123130
+ ],
+ "annotated-doc": [
+  "0.0.5",
+  "annotated_doc-0.0.5-py3-none-any.whl",
+  5302
+ ],
+ "rich": [
+  "15.0.0",
+  "rich-15.0.0-py3-none-any.whl",
+  310654
+ ],
+ "pygments": [
+  "2.21.0",
+  "pygments-2.21.0-py3-none-any.whl",
+  1250147
+ ],
+ "markdown-it-py": [
+  "4.2.0",
+  "markdown_it_py-4.2.0-py3-none-any.whl",
+  91687
+ ],
+ "mdurl": [
+  "0.1.2",
+  "mdurl-0.1.2-py3-none-any.whl",
+  9979
+ ],
+ "shellingham": [
+  "1.5.4",
+  "shellingham-1.5.4-py2.py3-none-any.whl",
+  9755
+ ],
+ "regex": [
+  "2026.9.29",
+  "regex-2026.9.29-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+  805885
+ ]
+}
