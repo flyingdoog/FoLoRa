@@ -35,6 +35,23 @@ the loss on the answers only, one night of 1.48M tokens takes
 
 ## Results
 
+![Time per training step of 8 records (3,431 tokens) on a OnePlus 13T: PyTorch on the CPU 361 s, fused CPU operators without the NPU 251 s, FoLoRa 62 s; energy per token on a OnePlus 15: 0.90, 0.71 and 0.23 J](docs/folora/step-cost.svg)
+
+One optimizer step of Qwen3.5-4B with LoRA rank 16 on every projection, 8 records of 3,431 tokens in total, 8 CPU
+threads. Offloading the frozen-weight products to the NPU makes a step 4.0× faster than the best CPU-only code (5.8×
+faster than PyTorch on the CPU), at less than a third of the energy per token.
+
+![LaMP-2 dev accuracy. Qwen3.5-2B: base 31.8%, MeZO 37.9%, FoLoRa 59.0%, GPU 59.0 and 58.0%. Qwen3-4B: 36.9, 37.0, 57.5, 58.2, 57.7%. Llama-3.2-3B: 32.2, 34.8, 61.1, 61.3, 61.1%](docs/folora/lamp2-accuracy.svg)
+
+Adapters trained on the phone are as accurate as the same recipe trained on a GPU with two dropout seeds, on a hybrid
+(Qwen3.5) and two dense models. Zeroth-order training (MeZO, the best adapter of a learning-rate and step sweep) gains at
+most 6 points over the base model, against 21–29 points for backpropagation.
+
+![Training loss per step of LaMP-3 on Qwen3.5-4B, moving mean of 15 steps: the two phones and the two GPU seeds follow the same curve](docs/folora/loss-lamp3.svg)
+
+Per-step training loss over one epoch of LaMP-3 (Qwen3.5-4B, 1.2M tokens): on both phones it stays as close to the GPU
+runs as the two GPU seeds are to each other. The logs are in [`tools/folora/reference/`](tools/folora/reference/).
+
 | | |
 |---|---|
 | **Time** | One night of nightly personalization (882 records × 2 epochs, 1,483,048 tokens, 222 steps): 7.82 h on a OnePlus 13T (Snapdragon 8 Elite, Hexagon v79), 8.57 h on a OnePlus 15 (Snapdragon 8 Elite Gen 5, Hexagon v81), about 70 h on the phone's CPU with PyTorch |
@@ -42,7 +59,7 @@ the loss on the answers only, one night of 1.48M tokens takes
 | **Accuracy, nightly personalization** | next-day accuracy of the night's adapter: 103 of 175 trained on the phone, 108 and 102 on a GPU |
 | **Accuracy, LaMP-2** | dev accuracy, phone against two GPU seeds: Qwen3.5-2B 58.96% (GPU 58.96 / 57.95%), Qwen3-4B 57.51% (58.24 / 57.66%), Llama-3.2-3B 61.13% (61.27 / 61.13%); base models 31.8%, 36.9%, 32.2% |
 | **Phone GPU** | the open LoRA trainer for phone GPUs (QVAC Fabric, Vulkan) is 13–19× slower on the same phones, and on LaMP-2's conversations the Adreno 830 loses its Vulkan device |
-| **Forward-only training** | zeroth-order MeZO reaches 30–38% on LaMP-2, no better than the base models (32–37%), and 500 of its steps take longer on the phone than one epoch of backpropagation |
+| **Forward-only training** | zeroth-order MeZO reaches at most 35–38% on LaMP-2, against 32–37% for the base models and 58–61% for backpropagation, and 500 of its steps take longer on the phone than one epoch of backpropagation |
 | **Reproducibility** | all 222 per-step losses and the adapter (md5 `9be53944…`) are bit-identical across both phones, with and without overlap, and across interruptions |
 
 Every whole-night run used a clip-on fan and a charger. Without a fan, the phone reaches thermal throttling within
